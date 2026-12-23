@@ -25,7 +25,7 @@ _MODELS_DIR = _ROOT / "models"
 _ALLOWED_HOSTS = {"127.0.0.1", "localhost", "::1"}
 _START_TS = time.time()
 
-_API_VERSION = 2
+_API_VERSION = 3
 _LOOK = "orb"
 _VISION_ON = False
 _VISION_AT = 0.0

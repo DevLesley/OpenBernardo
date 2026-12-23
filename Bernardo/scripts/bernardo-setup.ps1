@@ -193,7 +193,7 @@ try {
   }
   Say "Node.js $nodeVer e npm $npmVer detectados." 'Green'
 
-  foreach($folder in @('models','skills','logs')){New-Item -ItemType Directory -Force -Path (Join-Path $Root $folder)|Out-Null}
+  foreach($folder in @('models','voices','skills','logs')){New-Item -ItemType Directory -Force -Path (Join-Path $Root $folder)|Out-Null}
 
   # Motor llama.cpp que acompanha o projeto (sem Ollama obrigatorio).
   $llamaDir = Join-Path $Root 'llama'
@@ -324,6 +324,38 @@ try {
     }
   }
 
+  # Voz neural pt-BR masculina gratuita e redistribuivel (Piper CC0: pt_BR-faber-medium).
+  $voicesDir = Join-Path $Root 'voices'
+  $piperOnnx = Join-Path $voicesDir 'pt_BR-faber-medium.onnx'
+  $piperJson = Join-Path $voicesDir 'pt_BR-faber-medium.onnx.json'
+  $hasAnyPiper = [bool](Get-ChildItem $voicesDir -Filter '*.onnx' -Recurse -ErrorAction SilentlyContinue)
+  if (-not $hasAnyPiper) {
+    try {
+      Say 'Baixando voz masculina pt-BR offline (Piper Faber CC0, cerca de 63 MB, so na primeira vez)...'
+      $baseUrl = 'https://huggingface.co/rhasspy/piper-voices/resolve/main/pt/pt_BR/faber/medium'
+      Invoke-WebRequest -Uri "$baseUrl/pt_BR-faber-medium.onnx" -OutFile $piperOnnx -UseBasicParsing -TimeoutSec 120
+      Invoke-WebRequest -Uri "$baseUrl/pt_BR-faber-medium.onnx.json" -OutFile $piperJson -UseBasicParsing -TimeoutSec 30
+      Say 'Voz pt_BR-faber-medium salva em voices\.' 'Green'
+    } catch {
+      Remove-Item $piperOnnx -Force -ErrorAction SilentlyContinue
+      Remove-Item $piperJson -Force -ErrorAction SilentlyContinue
+      Say 'Sem internet para baixar a voz pt-BR agora; usando voz local do Windows com efeito metalico.' 'Yellow'
+    }
+  }
+  $piperStamp = Join-Path $Root 'logs\piper-tts.stamp'
+  if (-not (Test-Path $piperStamp)) {
+    try {
+      Say 'Verificando pacote de voz offline (piper-tts)...'
+      & $venvPython -c "import piper" 2>$null
+      if ($LASTEXITCODE -ne 0) {
+        Start-LoggedProcess $uv.Source @('pip','install','--python',$venvPython,'piper-tts') $Root (Join-Path $Root 'logs\piper.log') (Join-Path $Root 'logs\piper-error.log') 'Piper'
+      }
+      Set-Content -Path $piperStamp -Value 'ok'
+    } catch {
+      Say 'Nao foi possivel instalar piper-tts agora (offline); usando voz local do Windows.' 'Yellow'
+    }
+  }
+
   if(-not (Get-ChildItem (Join-Path $Root 'models') -Filter '*.gguf' -Recurse -ErrorAction SilentlyContinue)){
     Say 'Nenhum modelo .gguf em models\. O Bernardo abre mesmo assim; coloque o arquivo la quando quiser.' 'Yellow'
   }
@@ -333,7 +365,7 @@ try {
     $reuseCurrent = $false
     try {
       $curHealth = Invoke-RestMethod -Uri 'http://127.0.0.1:8000/health' -TimeoutSec 1
-      if ($curHealth.service -eq 'bernardo' -and [int]($curHealth.api_version) -ge 2) {
+      if ($curHealth.service -eq 'bernardo' -and [int]($curHealth.api_version) -ge 3) {
         $reuseCurrent = $true
       } elseif ($curHealth.service -eq 'bernardo') {
         Say 'Encerrando instancia antiga do Bernardo para aplicar atualizacoes...' 'Yellow'

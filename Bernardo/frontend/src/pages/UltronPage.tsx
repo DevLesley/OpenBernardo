@@ -1968,7 +1968,7 @@ export function UltronPage() {
             <label>
               Motor de voz
               <select value={settings.engine} onChange={(e) => update({ engine: e.target.value as Settings['engine'] })}>
-                <option value="ultron">Bernardo (grave, metálica)</option>
+                <option value="ultron">Bernardo / Jarvis (grave, metálica pt-BR offline)</option>
                 <option value="browser">Instantâneo (vozes neurais do navegador)</option>
                 <option value="kokoro">Kokoro (local, ~3 s por frase)</option>
               </select>
