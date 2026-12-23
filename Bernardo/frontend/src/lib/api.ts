@@ -399,6 +399,7 @@ export async function transcribeAudio(audioBlob: Blob, filename = 'recording.web
   const res = await apiFetch(`/v1/speech/transcribe`, {
     method: 'POST',
     body: formData,
+    signal: AbortSignal.timeout(30000),
   });
   if (!res.ok) {
     let detail = "";

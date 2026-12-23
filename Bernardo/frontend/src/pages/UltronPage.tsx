@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import type React from 'react';
 import { useNavigate } from 'react-router';
 import { ChevronDown, Crosshair, Eye, History, Mic, MicOff, Send, Settings2, Square, X } from 'lucide-react';
-import { authHeaders, synthesizeSpeech, transcribeAudio } from '../lib/api';
+import { authHeaders, transcribeAudio } from '../lib/api';
 import { checkLink, fetchHistory, hub, isSynced, listenOnce, loadLink, logTurn, onPhone, saveLink, speakNative, stopNative, type PhoneLink } from '../lib/phone';
 import { drawSphere, fire, makeMesh } from '../lib/neuralSphere';
 import { isBargeIn, isPastEcho } from '../lib/echo';
@@ -43,24 +43,39 @@ const ACCENTS = {
 } as const;
 type Accent = keyof typeof ACCENTS;
 
-const KOKORO_VOICES = [
-  ['bm_george', 'George — Masculino britânico'],
-  ['bm_lewis', 'Lewis — Masculino britânico'],
-  ['bf_emma', 'Emma — Feminino britânico'],
-  ['bf_isabella', 'Isabella — Feminino britânico'],
-  ['am_adam', 'Adam — Masculino americano'],
-  ['am_michael', 'Michael — Masculino americano'],
-  ['af_heart', 'Heart — Feminino americano'],
-  ['af_bella', 'Bella — Feminino americano'],
-] as const;
+type VoiceEffect = 'jarvis' | 'ultron' | 'radio' | 'clean';
+type VoiceEffectOption = { id: VoiceEffect; label: string };
+type ServerVoice = { id: string; label: string; backend: string; lang: string; gender: string };
+
+const VOICE_EFFECTS_FALLBACK: VoiceEffectOption[] = [
+  { id: 'jarvis', label: 'J.A.R.V.I.S. (grave metálico, Homem de Ferro)' },
+  { id: 'ultron', label: 'Ultron (mais grave, metálico intenso)' },
+  { id: 'radio', label: 'Rádio / Armadura (HUD metálico leve)' },
+  { id: 'clean', label: 'Natural (sem efeito metálico)' },
+];
+
+function effectShortLabel(id: VoiceEffect): string {
+  switch (id) {
+    case 'jarvis':
+      return 'J.A.R.V.I.S.';
+    case 'ultron':
+      return 'Ultron';
+    case 'radio':
+      return 'Rádio';
+    case 'clean':
+      return 'Natural';
+  }
+}
 
 type Settings = {
   accent: Accent;
   ears: 'browser' | 'whisper'; // browser = Edge/Chrome cloud recognition, live + fast
   lang: 'pt-BR' | 'en-IN' | 'en-GB' | 'en-US' | 'hi-IN';
-  engine: 'ultron' | 'browser' | 'kokoro';
-  browserVoice: string; // '' = best British voice available
-  kokoroVoice: string;
+  engine: 'ultron' | 'browser' | 'kokoro'; // mantido por compatibilidade com saves antigos
+  effect: VoiceEffect;
+  voice: string; // '' = automática offline pt-BR; ou piper:/kokoro:/sapi:/browser:
+  browserVoice: string; // mantido por compatibilidade com saves antigos
+  kokoroVoice: string; // mantido por compatibilidade com saves antigos
   rate: number;
   model: string;
   replyStyle: 'short' | 'detailed';
@@ -78,6 +93,8 @@ const DEFAULTS: Settings = {
   ears: 'whisper',
   lang: 'pt-BR',
   engine: 'ultron',
+  effect: 'jarvis',
+  voice: '',
   browserVoice: '',
   kokoroVoice: 'bm_george',
   rate: 1.05,
@@ -134,6 +151,9 @@ function loadSettings(): Settings {
     if (saved.voz3 !== 1) Object.assign(saved, { voz3: 1, pauseMs: 900, sensitivity: 4 });
     // Uma vez: prioriza o modelo local em models/ para funcionar 100% offline.
     if (saved.offline !== 1) Object.assign(saved, { offline: 1, model: LOCAL_MODEL });
+    // Uma vez: separa Efeito de voz (jarvis/ultron/radio/clean) da Voz real.
+    if (saved.voz4 !== 1) Object.assign(saved, { voz4: 1, effect: saved.effect || 'jarvis', voice: typeof saved.voice === 'string' ? saved.voice : '' });
+    if (!VOICE_EFFECTS_FALLBACK.some((e) => e.id === saved.effect)) saved.effect = 'jarvis';
     return { ...DEFAULTS, ...saved };
   } catch {
     return DEFAULTS;
@@ -228,13 +248,21 @@ async function* streamTokens(url: string, body: object, signal: AbortSignal, hea
   }
 }
 
-/** Ultron's voice from the local server (deep neural voice + metallic effect). */
-async function ultronSpeech(text: string, signal?: AbortSignal): Promise<Blob> {
+/** Local server TTS with independent voice selection + DSP effect. */
+async function ultronSpeech(
+  text: string,
+  opts?: { voiceId?: string; speed?: number; effect?: VoiceEffect; signal?: AbortSignal },
+): Promise<Blob> {
   const r = await fetch(hub() + '/v1/ultron/speak', {
     method: 'POST',
     headers: authHeaders({ 'Content-Type': 'application/json' }),
-    body: JSON.stringify({ text: text.slice(0, 1500) }),
-    signal,
+    body: JSON.stringify({
+      text: text.slice(0, 1500),
+      voice_id: opts?.voiceId || undefined,
+      speed: opts?.speed ?? 1.05,
+      effect: opts?.effect || 'jarvis',
+    }),
+    signal: opts?.signal,
   });
   if (!r.ok) throw new Error(`voice ${r.status}`);
   return r.blob();
@@ -405,6 +433,9 @@ export function UltronPage() {
   const [stats, setStats] = useState<Stats | null>(null);
   const [cpuHist, setCpuHist] = useState<number[]>([]);
   const [localModels, setLocalModels] = useState<{ id: string; owned_by?: string; size_mb?: number; loaded?: boolean }[]>([]);
+  const [serverVoices, setServerVoices] = useState<ServerVoice[]>([]);
+  const [voiceEffects, setVoiceEffects] = useState<VoiceEffectOption[]>(VOICE_EFFECTS_FALLBACK);
+  const [testingVoice, setTestingVoice] = useState(false);
   useEffect(() => {
     const loadModels = () =>
       fetch(hub() + '/v1/models', { headers: authHeaders() })
@@ -413,8 +444,20 @@ export function UltronPage() {
           if (Array.isArray(d?.data)) setLocalModels(d.data);
         })
         .catch(() => undefined);
+    const loadServerVoices = () =>
+      fetch(hub() + '/v1/ultron/voices', { headers: authHeaders() })
+        .then((r) => (r.ok ? r.json() : null))
+        .then((d) => {
+          if (Array.isArray(d?.voices)) setServerVoices(d.voices);
+          if (Array.isArray(d?.effects) && d.effects.length) setVoiceEffects(d.effects);
+        })
+        .catch(() => undefined);
     loadModels();
-    if (showSettings) loadModels();
+    loadServerVoices();
+    if (showSettings) {
+      loadModels();
+      loadServerVoices();
+    }
   }, [showSettings]);
   useEffect(() => {
     const load = () =>
@@ -565,8 +608,23 @@ export function UltronPage() {
         const rec = recorderRef.current;
         recorderRef.current = null;
         if (!rec || rec.state === 'inactive') return resolve(null);
-        rec.onstop = () => resolve(new Blob(chunksRef.current, { type: rec.mimeType || 'audio/webm' }));
-        rec.stop();
+        let done = false;
+        const finish = () => {
+          if (done) return;
+          done = true;
+          resolve(new Blob(chunksRef.current, { type: rec.mimeType || 'audio/webm' }));
+        };
+        const timer = window.setTimeout(finish, 1500);
+        rec.onstop = () => {
+          window.clearTimeout(timer);
+          finish();
+        };
+        try {
+          rec.stop();
+        } catch {
+          window.clearTimeout(timer);
+          finish();
+        }
       }),
     [],
   );
@@ -803,7 +861,8 @@ export function UltronPage() {
         // Android's WebView has no speechSynthesis: the phone's own voice instead.
         if (onPhone()) return void speakNative(text, hindi ? 'hi-IN' : s.lang).catch(() => undefined).then(resolve);
         const u = new SpeechSynthesisUtterance(text);
-        const v = hindi ? speechSynthesis.getVoices().find((x) => x.lang === 'hi-IN') : pickBrowserVoice(s.browserVoice);
+        const browserName = s.voice.startsWith('browser:') ? s.voice.slice(8) : s.browserVoice;
+        const v = hindi ? speechSynthesis.getVoices().find((x) => x.lang === 'hi-IN') : pickBrowserVoice(browserName);
         if (v) u.voice = v;
         u.lang = hindi ? 'hi-IN' : 'pt-BR'; // vale mesmo antes de a lista de vozes carregar
         u.rate = s.rate;
@@ -876,25 +935,22 @@ export function UltronPage() {
       // starts long before the whole reply has been generated.
       let playing: Promise<void> = Promise.resolve();
       // Phone away from the PC: no PC voice, so Android's own (playBrowser -> native).
-      const engine = isSynced() ? s.engine : 'browser';
+      const useBrowser = !isSynced() || s.voice.startsWith('browser:');
       const speak = (sentence: string) => {
         const clean = cleanForSpeech(sentence, s.creator);
         if (!/[a-z0-9\u0900-\u097f]/i.test(clean)) return; // Hindi-only sentences are speech too
-        const audio =
-          engine === 'kokoro'
-            ? synthesizeSpeech(clean, { voiceId: s.kokoroVoice, speed: s.rate, signal: abort.signal }).catch(() => null)
-            : engine === 'ultron'
-              ? ultronSpeech(clean, abort.signal).catch((e) => {
-                if (!abort.signal.aborted) say({ role: 'system', text: `Voz do servidor falhou (${(e as Error).message}); usando a voz do navegador.` });
-                return null;
-              })
-              : null;
+        const audio = useBrowser
+          ? null
+          : ultronSpeech(clean, { voiceId: s.voice || undefined, speed: s.rate, effect: s.effect, signal: abort.signal }).catch((e) => {
+              if (!abort.signal.aborted) say({ role: 'system', text: `Voz do servidor falhou (${(e as Error).message}); usando a voz do navegador.` });
+              return null;
+            });
         playing = playing.then(async () => {
           if (runId !== runIdRef.current) return;
           const blob = await audio;
           if (runId !== runIdRef.current) return;
           if (phaseRef.current !== 'speaking') go('speaking');
-          if (engine !== 'browser' && blob) await playKokoro(blob, runId);
+          if (!useBrowser && blob) await playKokoro(blob, runId);
           else await playBrowser(clean, runId);
         });
       };
@@ -1035,12 +1091,11 @@ export function UltronPage() {
       say({ role: 'ultron', text: shown });
       spokenRef.current = shown;
       go('speaking');
+      const useBrowser = !isSynced() || s.voice.startsWith('browser:');
       for (const part of shown.match(/[^.!?…।]+[.!?…।]*\s*/g) || [shown]) {
         if (runId !== runIdRef.current) return;
-        if (s.engine !== 'browser') {
-          const blob = await (s.engine === 'ultron'
-            ? ultronSpeech(part)
-            : synthesizeSpeech(part, { voiceId: s.kokoroVoice, speed: s.rate })).catch(() => null);
+        if (!useBrowser) {
+          const blob = await ultronSpeech(part, { voiceId: s.voice || undefined, speed: s.rate, effect: s.effect }).catch(() => null);
           if (blob) await playKokoro(blob, runId);
           else await playBrowser(part, runId);
         } else await playBrowser(part, runId);
@@ -1659,7 +1714,18 @@ export function UltronPage() {
             <dt>Audição</dt>
             <dd>{settings.ears === 'browser' ? `Navegador · ${settings.lang}` : 'Whisper · local'}</dd>
             <dt>Voz</dt>
-            <dd>{settings.engine === 'ultron' ? 'Bernardo' : settings.engine === 'browser' ? pickBrowserVoice(settings.browserVoice)?.name.replace(/^Microsoft /, '') || 'Navegador' : `Kokoro · ${settings.kokoroVoice}`}</dd>
+            <dd>
+              {(() => {
+                const eff = effectShortLabel(settings.effect);
+                if (!settings.voice) return `Auto · ${eff}`;
+                if (settings.voice.startsWith('browser:')) {
+                  return `${settings.voice.slice(8).replace(/^Microsoft /, '')} · Navegador`;
+                }
+                const found = serverVoices.find((v) => v.id === settings.voice);
+                const label = found ? found.label.split(' — ')[0] : settings.voice.replace(/^(piper|kokoro|sapi):/, '');
+                return `${label} · ${eff}`;
+              })()}
+            </dd>
             <dt>Atividade</dt>
             <dd>{stats ? uptime(stats.uptime_s) : 'conectando…'}</dd>
           </dl>
@@ -1966,40 +2032,71 @@ export function UltronPage() {
             </label>
 
             <label>
-              Motor de voz
-              <select value={settings.engine} onChange={(e) => update({ engine: e.target.value as Settings['engine'] })}>
-                <option value="ultron">Bernardo / Jarvis (grave, metálica pt-BR offline)</option>
-                <option value="browser">Instantâneo (vozes neurais do navegador)</option>
-                <option value="kokoro">Kokoro (local, ~3 s por frase)</option>
+              Efeito de voz
+              <select value={settings.effect} onChange={(e) => update({ effect: e.target.value as VoiceEffect })}>
+                {voiceEffects.map((ef) => (
+                  <option key={ef.id} value={ef.id}>
+                    {ef.label}
+                  </option>
+                ))}
               </select>
             </label>
 
-            {settings.engine === 'browser' ? (
-              <label>
-                Voz
-                <select value={settings.browserVoice} onChange={(e) => update({ browserVoice: e.target.value })}>
-                  <option value="">Automática (português)</option>
-                  {voices
-                    .filter((v) => /^(pt|en)/i.test(v.lang))
-                    .map((v) => (
-                      <option key={v.name} value={v.name}>
-                        {v.name.replace(/^Microsoft /, '')} · {v.lang}
+            <label>
+              Voz
+              <select value={settings.voice} onChange={(e) => update({ voice: e.target.value })}>
+                <option value="">Automática (melhor pt-BR offline)</option>
+                {serverVoices.length > 0 && (
+                  <optgroup label="Vozes locais (com efeito)">
+                    {serverVoices.map((v) => (
+                      <option key={v.id} value={v.id}>
+                        {v.label}
                       </option>
                     ))}
-                </select>
-              </label>
-            ) : (
-              <label>
-                Voz
-                <select value={settings.kokoroVoice} onChange={(e) => update({ kokoroVoice: e.target.value })}>
-                  {KOKORO_VOICES.map(([id, name]) => (
-                    <option key={id} value={id}>
-                      {name}
-                    </option>
-                  ))}
-                </select>
-              </label>
-            )}
+                  </optgroup>
+                )}
+                {voices.filter((v) => /^(pt|en)/i.test(v.lang)).length > 0 && (
+                  <optgroup label="Vozes do navegador (sem efeito)">
+                    {voices
+                      .filter((v) => /^(pt|en)/i.test(v.lang))
+                      .map((v) => (
+                        <option key={`browser:${v.name}`} value={`browser:${v.name}`}>
+                          {v.name.replace(/^Microsoft /, '')} · {v.lang}
+                        </option>
+                      ))}
+                  </optgroup>
+                )}
+              </select>
+            </label>
+
+            <button
+              type="button"
+              className="jv-reset"
+              disabled={testingVoice}
+              onClick={async () => {
+                setTestingVoice(true);
+                const runId = ++runIdRef.current;
+                const sample = 'Sistemas online. Efeito e voz aplicados.';
+                try {
+                  if (settings.voice.startsWith('browser:') || !isSynced()) {
+                    await playBrowser(sample, runId);
+                  } else {
+                    const blob = await ultronSpeech(sample, {
+                      voiceId: settings.voice || undefined,
+                      speed: settings.rate,
+                      effect: settings.effect,
+                    });
+                    await playKokoro(blob, runId);
+                  }
+                } catch (e) {
+                  say({ role: 'system', text: `Falha ao testar voz (${(e as Error).message}).` });
+                } finally {
+                  setTestingVoice(false);
+                }
+              }}
+            >
+              {testingVoice ? 'Testando…' : 'Testar voz'}
+            </button>
 
             <label>
               Velocidade da fala <output>{settings.rate.toFixed(2)}×</output>

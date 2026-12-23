@@ -1,1 +1,0 @@
-import{r as e}from"./index-Bv_BTek6.js";async function t(){await e(`plugin:process|restart`)}export{t as relaunch};

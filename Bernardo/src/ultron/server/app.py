@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import platform
@@ -25,7 +26,7 @@ _MODELS_DIR = _ROOT / "models"
 _ALLOWED_HOSTS = {"127.0.0.1", "localhost", "::1"}
 _START_TS = time.time()
 
-_API_VERSION = 3
+_API_VERSION = 5
 _LOOK = "orb"
 _VISION_ON = False
 _VISION_AT = 0.0
@@ -301,6 +302,15 @@ class SpeechSynthesizeRequest(BaseModel):
     text: str
     voice_id: str | None = None
     speed: float = 1.05
+    effect: str | None = None
+
+
+@app.get("/v1/ultron/voices")
+def ultron_voices_list() -> dict[str, Any]:
+    return {
+        "voices": local_voice.list_available_voices(),
+        "effects": local_voice.VOICE_EFFECTS,
+    }
 
 
 @app.post("/v1/speech/synthesize")
@@ -309,6 +319,7 @@ def speech_synthesize(request: Request, body: SpeechSynthesizeRequest) -> Respon
     try:
         audio_bytes, media_type = local_voice.synthesize(
             body.text,
+            effect=body.effect or "clean",
             ultron_fx=False,
             voice_id=body.voice_id,
             speed=body.speed,
@@ -326,6 +337,7 @@ def ultron_speak(request: Request, body: SpeechSynthesizeRequest) -> Response:
     try:
         audio_bytes, media_type = local_voice.synthesize(
             body.text,
+            effect=body.effect or "jarvis",
             ultron_fx=True,
             voice_id=body.voice_id,
             speed=body.speed,
@@ -344,7 +356,12 @@ async def speech_transcribe(request: Request, file: UploadFile = File(...)) -> d
     if not audio_bytes:
         raise HTTPException(status_code=400, detail="Áudio vazio.")
     try:
-        return local_voice.transcribe(audio_bytes, filename=file.filename or "recording.webm", language="pt")
+        return await asyncio.to_thread(
+            local_voice.transcribe,
+            audio_bytes,
+            filename=file.filename or "recording.webm",
+            language="pt",
+        )
     except RuntimeError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
 

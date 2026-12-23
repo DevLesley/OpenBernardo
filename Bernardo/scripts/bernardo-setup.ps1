@@ -312,6 +312,23 @@ try {
     throw 'python.exe nao foi encontrado no ambiente virtual (.venv\Scripts\python.exe).'
   }
 
+  # Encerra instancia antiga do Bernardo antes de atualizar pacotes em .venv (evita DLL travada).
+  $reuseCurrent = $false
+  if ($Launch) {
+    try {
+      $curHealth = Invoke-RestMethod -Uri 'http://127.0.0.1:8000/health' -TimeoutSec 1
+      if ($curHealth.service -eq 'bernardo' -and [int]($curHealth.api_version) -ge 5) {
+        $reuseCurrent = $true
+      } elseif ($curHealth.service -eq 'bernardo') {
+        Say 'Encerrando instancia antiga do Bernardo para aplicar atualizacoes...' 'Yellow'
+        Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
+          Where-Object { $_.CommandLine -like '*ultron.ultron_desktop*' } |
+          ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+        Start-Sleep -Milliseconds 1000
+      }
+    } catch {}
+  }
+
   # Modelos de voz (Whisper) baixados aqui, para o servidor nao travar ao abrir.
   $voiceStamp=Join-Path $Root 'logs\whisper-base.stamp'
   if(-not (Test-Path $voiceStamp)){
@@ -320,39 +337,55 @@ try {
       Start-LoggedProcess $venvPython @('-c',"`"from faster_whisper import download_model as d; d('tiny'); d('base')`"") $Root (Join-Path $Root 'logs\voz.log') (Join-Path $Root 'logs\voz-error.log') 'Voz'
       Set-Content -Path $voiceStamp -Value 'ok'
     } catch {
-      Say 'Sem internet para baixar o Whisper agora; continuando em modo offline.' 'Yellow'
+      Say "Aviso: falha ao baixar Whisper ($($_.Exception.Message)). Continuando em modo offline." 'Yellow'
     }
   }
 
   # Voz neural pt-BR masculina gratuita e redistribuivel (Piper CC0: pt_BR-faber-medium).
+  try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 } catch {}
   $voicesDir = Join-Path $Root 'voices'
   $piperOnnx = Join-Path $voicesDir 'pt_BR-faber-medium.onnx'
   $piperJson = Join-Path $voicesDir 'pt_BR-faber-medium.onnx.json'
-  $hasAnyPiper = [bool](Get-ChildItem $voicesDir -Filter '*.onnx' -Recurse -ErrorAction SilentlyContinue)
+  # Remove downloads incompletos de tentativas anteriores.
+  if ((Test-Path $piperOnnx) -and ((Get-Item $piperOnnx).Length -lt 10485760)) {
+    Remove-Item $piperOnnx,$piperJson -Force -ErrorAction SilentlyContinue
+  }
+  $hasAnyPiper = [bool](Get-ChildItem $voicesDir -Filter '*.onnx' -Recurse -ErrorAction SilentlyContinue | Where-Object { $_.Length -ge 10485760 -and (Test-Path "$($_.FullName).json") })
   if (-not $hasAnyPiper) {
     try {
       Say 'Baixando voz masculina pt-BR offline (Piper Faber CC0, cerca de 63 MB, so na primeira vez)...'
       $baseUrl = 'https://huggingface.co/rhasspy/piper-voices/resolve/main/pt/pt_BR/faber/medium'
-      Invoke-WebRequest -Uri "$baseUrl/pt_BR-faber-medium.onnx" -OutFile $piperOnnx -UseBasicParsing -TimeoutSec 120
-      Invoke-WebRequest -Uri "$baseUrl/pt_BR-faber-medium.onnx.json" -OutFile $piperJson -UseBasicParsing -TimeoutSec 30
+      $onnxUrl = "$baseUrl/pt_BR-faber-medium.onnx?download=true"
+      $jsonUrl = "$baseUrl/pt_BR-faber-medium.onnx.json?download=true"
+      $curlExe = Get-Command curl.exe -ErrorAction SilentlyContinue
+      if ($curlExe) {
+        Start-LoggedProcess $curlExe.Source @('-fL','--retry','3','--connect-timeout','15','-o',$piperOnnx,$onnxUrl) $Root (Join-Path $Root 'logs\piper-dl.log') (Join-Path $Root 'logs\piper-dl-error.log') 'Voz-ONNX'
+        Start-LoggedProcess $curlExe.Source @('-fL','--retry','3','--connect-timeout','15','-o',$piperJson,$jsonUrl) $Root (Join-Path $Root 'logs\piper-dl.log') (Join-Path $Root 'logs\piper-dl-error.log') 'Voz-JSON'
+      } else {
+        Invoke-WebRequest -Uri $onnxUrl -OutFile $piperOnnx -UseBasicParsing -TimeoutSec 180
+        Invoke-WebRequest -Uri $jsonUrl -OutFile $piperJson -UseBasicParsing -TimeoutSec 30
+      }
+      if (-not (Test-Path $piperOnnx) -or ((Get-Item $piperOnnx).Length -lt 10485760)) {
+        throw 'Arquivo .onnx da voz veio incompleto.'
+      }
+      $null = Get-Content $piperJson -Raw | ConvertFrom-Json
       Say 'Voz pt_BR-faber-medium salva em voices\.' 'Green'
     } catch {
-      Remove-Item $piperOnnx -Force -ErrorAction SilentlyContinue
-      Remove-Item $piperJson -Force -ErrorAction SilentlyContinue
-      Say 'Sem internet para baixar a voz pt-BR agora; usando voz local do Windows com efeito metalico.' 'Yellow'
+      Remove-Item $piperOnnx,$piperJson -Force -ErrorAction SilentlyContinue
+      Say "Nao foi possivel baixar a voz pt-BR agora ($($_.Exception.Message)). Usando voz local do Windows com efeito metalico." 'Yellow'
     }
   }
   $piperStamp = Join-Path $Root 'logs\piper-tts.stamp'
-  if (-not (Test-Path $piperStamp)) {
+  if (-not (Test-Path $piperStamp) -and -not $reuseCurrent) {
     try {
       Say 'Verificando pacote de voz offline (piper-tts)...'
-      & $venvPython -c "import piper" 2>$null
-      if ($LASTEXITCODE -ne 0) {
-        Start-LoggedProcess $uv.Source @('pip','install','--python',$venvPython,'piper-tts') $Root (Join-Path $Root 'logs\piper.log') (Join-Path $Root 'logs\piper-error.log') 'Piper'
+      $chk = Start-Process -FilePath $venvPython -ArgumentList '-c','import piper' -WorkingDirectory $Root -Wait -PassThru -WindowStyle Hidden
+      if ($chk.ExitCode -ne 0) {
+        Start-LoggedProcess $uv.Source @('pip','install','--python',$venvPython,'--upgrade-strategy','only-if-needed','piper-tts') $Root (Join-Path $Root 'logs\piper.log') (Join-Path $Root 'logs\piper-error.log') 'Piper'
       }
       Set-Content -Path $piperStamp -Value 'ok'
     } catch {
-      Say 'Nao foi possivel instalar piper-tts agora (offline); usando voz local do Windows.' 'Yellow'
+      Say "Nao foi possivel instalar piper-tts agora ($($_.Exception.Message)). Usando voz local do Windows." 'Yellow'
     }
   }
 
@@ -361,20 +394,6 @@ try {
   }
   if($Launch){
     $env:PYTHONPATH = Join-Path $Root 'src'
-    # Se uma versao antiga do Bernardo ainda estiver ocupando a porta 8000, encerra para subir a nova.
-    $reuseCurrent = $false
-    try {
-      $curHealth = Invoke-RestMethod -Uri 'http://127.0.0.1:8000/health' -TimeoutSec 1
-      if ($curHealth.service -eq 'bernardo' -and [int]($curHealth.api_version) -ge 3) {
-        $reuseCurrent = $true
-      } elseif ($curHealth.service -eq 'bernardo') {
-        Say 'Encerrando instancia antiga do Bernardo para aplicar atualizacoes...' 'Yellow'
-        Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
-          Where-Object { $_.CommandLine -like '*ultron.ultron_desktop*' } |
-          ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
-        Start-Sleep -Milliseconds 900
-      }
-    } catch {}
     $launcher = if (Test-Path $pythonw) { $pythonw } else { $venvPython }
     if ($reuseCurrent) {
       Say 'Bernardo atualizado ja esta em execucao; abrindo interface...'
