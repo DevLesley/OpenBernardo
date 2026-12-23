@@ -127,9 +127,19 @@ function Get-SafeHash([string]$Path) {
   }
   return 'missing'
 }
+function Format-ProcArg([string]$Arg) {
+  if ($null -eq $Arg) { return '""' }
+  if ($Arg.Length -eq 0) { return '""' }
+  if ($Arg.StartsWith('"') -and $Arg.EndsWith('"')) { return $Arg }
+  if ($Arg -match '[\s"]') {
+    return '"' + ($Arg -replace '(\\*)"', '$1$1\"' -replace '(\\+)$', '$1$1') + '"'
+  }
+  return $Arg
+}
 function Start-LoggedProcess([string]$Exe,[string[]]$Arguments,[string]$Work,[string]$Out,[string]$Err,[string]$Label) {
   Remove-Item $Out,$Err -Force -ErrorAction SilentlyContinue
-  $p=Start-Process -FilePath $Exe -ArgumentList $Arguments -WorkingDirectory $Work -PassThru -WindowStyle Hidden -RedirectStandardOutput $Out -RedirectStandardError $Err
+  $quotedArgs = @($Arguments | ForEach-Object { Format-ProcArg $_ })
+  $p=Start-Process -FilePath $Exe -ArgumentList $quotedArgs -WorkingDirectory $Work -PassThru -WindowStyle Hidden -RedirectStandardOutput $Out -RedirectStandardError $Err
   $null=$p.Handle
   while(-not $p.HasExited) {
     foreach($f in @($Out,$Err)){
@@ -148,7 +158,34 @@ function Start-LoggedProcess([string]$Exe,[string[]]$Arguments,[string]$Work,[st
     throw "$Label falhou (codigo $($p.ExitCode)). $detail"
   }
 }
+function Download-File([string]$Url,[string]$OutFile,[string]$LogBase,[string]$Label,[int]$TimeoutSec=180) {
+  Remove-Item $OutFile -Force -ErrorAction SilentlyContinue
+  $curlExe = Get-Command curl.exe -ErrorAction SilentlyContinue
+  $curlErr = $null
+  if ($curlExe) {
+    try {
+      Start-LoggedProcess $curlExe.Source @('-fL','--retry','3','--retry-delay','2','--connect-timeout','15','--max-time',"$TimeoutSec",'-o',$OutFile,$Url) $Root "$LogBase.log" "$LogBase-error.log" $Label
+      if ((Test-Path $OutFile) -and ((Get-Item $OutFile).Length -gt 0)) { return }
+      $curlErr = 'Arquivo baixado veio vazio.'
+    } catch {
+      $curlErr = $_.Exception.Message
+      Remove-Item $OutFile -Force -ErrorAction SilentlyContinue
+      Say "Aviso: curl falhou em $Label ($curlErr). Tentando via PowerShell..." 'Yellow'
+    }
+  }
+  try {
+    Invoke-WebRequest -Uri $Url -OutFile $OutFile -UseBasicParsing -TimeoutSec $TimeoutSec
+    if (-not (Test-Path $OutFile) -or ((Get-Item $OutFile).Length -le 0)) {
+      throw 'Arquivo baixado veio vazio.'
+    }
+  } catch {
+    Remove-Item $OutFile -Force -ErrorAction SilentlyContinue
+    $extra = if ($curlErr) { " [curl: $curlErr]" } else { '' }
+    throw "Falha ao baixar $Label ($($_.Exception.Message))$extra"
+  }
+}
 try {
+  try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 } catch {}
   Say 'Verificando Windows e dependencias...'
   if($env:OS -ne 'Windows_NT'){throw 'Esta versao requer Windows 10 ou 11.'}
 
@@ -204,7 +241,16 @@ try {
     $zipUrl = 'https://github.com/ggml-org/llama.cpp/releases/download/b13662/llama-b13662-bin-win-vulkan-x64.zip'
     $zipPath = Join-Path $env:TEMP 'llama-win-vulkan.zip'
     try {
-      Invoke-WebRequest -Uri $zipUrl -OutFile $zipPath -UseBasicParsing
+      try {
+        Download-File $zipUrl $zipPath (Join-Path $Root 'logs\llama-dl') 'llama.cpp' 300
+      } catch {
+        Say 'Link direto do llama.cpp indisponivel; buscando versao mais recente no GitHub...' 'Yellow'
+        $latest = Invoke-RestMethod -Uri 'https://api.github.com/repos/ggml-org/llama.cpp/releases/latest' -Headers @{ 'User-Agent' = 'Bernardo-Setup' } -TimeoutSec 20
+        $asset = $latest.assets | Where-Object { $_.name -match 'bin-win-vulkan-x64\.zip$' } | Select-Object -First 1
+        if (-not $asset -or -not $asset.browser_download_url) { throw }
+        $zipUrl = $asset.browser_download_url
+        Download-File $zipUrl $zipPath (Join-Path $Root 'logs\llama-dl') 'llama.cpp' 300
+      }
       Expand-Archive -Path $zipPath -DestinationPath $llamaDir -Force
       Remove-Item $zipPath -Force -ErrorAction SilentlyContinue
       # Localiza llama-server.exe mesmo se o ZIP extrair em subpasta com qualquer nome.
@@ -214,6 +260,7 @@ try {
         Remove-Item $foundLlama.DirectoryName -Recurse -Force -ErrorAction SilentlyContinue
       }
     } catch {
+      Remove-Item $zipPath -Force -ErrorAction SilentlyContinue
       throw "Falha ao baixar o llama-server: $($_.Exception.Message). Baixe manualmente de $zipUrl e extraia em llama\"
     }
     if (-not (Test-Path $llama)) {
@@ -301,10 +348,28 @@ try {
     Set-Content -Path $stampFile -Value $stamp -Encoding UTF8
   }
 
-  # Garante que a interface compilada exista para o servidor local entregar.
+  # Garante que a interface compilada exista e esteja atualizada com frontend\src\.
   $staticIndex = Join-Path $Root 'src\ultron\server\static\index.html'
-  if (-not (Test-Path $staticIndex)) {
-    Say 'Compilando a interface (primeira execucao)...'
+  $needBuild = -not (Test-Path $staticIndex)
+  if (-not $needBuild) {
+    try {
+      $indexTime = (Get-Item $staticIndex).LastWriteTimeUtc
+      $frontendDir = Join-Path $Root 'frontend'
+      $latestSrc = Get-ChildItem (Join-Path $frontendDir 'src') -Recurse -File -ErrorAction SilentlyContinue |
+        Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1
+      if ($latestSrc -and $latestSrc.LastWriteTimeUtc -gt $indexTime) {
+        $needBuild = $true
+      }
+      foreach ($cfgFile in @('vite.config.ts','package.json','index.html')) {
+        $cfgPath = Join-Path $frontendDir $cfgFile
+        if ((Test-Path $cfgPath) -and ((Get-Item $cfgPath).LastWriteTimeUtc -gt $indexTime)) {
+          $needBuild = $true
+        }
+      }
+    } catch {}
+  }
+  if ($needBuild) {
+    Say 'Atualizando a interface (compilando frontend)...'
     Start-LoggedProcess $npmExe @('run','build') (Join-Path $Root 'frontend') (Join-Path $Root 'logs\npm-build.log') (Join-Path $Root 'logs\npm-build-error.log') 'Build'
   }
 
@@ -317,7 +382,7 @@ try {
   if ($Launch) {
     try {
       $curHealth = Invoke-RestMethod -Uri 'http://127.0.0.1:8000/health' -TimeoutSec 1
-      if ($curHealth.service -eq 'bernardo' -and [int]($curHealth.api_version) -ge 5) {
+      if ($curHealth.service -eq 'bernardo' -and [int]($curHealth.api_version) -ge 6) {
         $reuseCurrent = $true
       } elseif ($curHealth.service -eq 'bernardo') {
         Say 'Encerrando instancia antiga do Bernardo para aplicar atualizacoes...' 'Yellow'
@@ -330,19 +395,31 @@ try {
   }
 
   # Modelos de voz (Whisper) baixados aqui, para o servidor nao travar ao abrir.
+  $env:HF_HUB_DISABLE_SYMLINKS_WARNING = '1'
   $voiceStamp=Join-Path $Root 'logs\whisper-base.stamp'
   if(-not (Test-Path $voiceStamp)){
+    $whisperTmp = Join-Path $env:TEMP 'bernardo-dl-whisper.py'
     try {
-      Say 'Baixando o reconhecimento de voz em portugues (cerca de 220 MB, so na primeira vez)...'
-      Start-LoggedProcess $venvPython @('-c',"`"from faster_whisper import download_model as d; d('tiny'); d('base')`"") $Root (Join-Path $Root 'logs\voz.log') (Join-Path $Root 'logs\voz-error.log') 'Voz'
+      Say 'Baixando o reconhecimento de voz em portugues (cerca de 145 MB, so na primeira vez)...'
+      Set-Content -Path $whisperTmp -Encoding UTF8 -Value @(
+        'import sys',
+        'from faster_whisper import download_model as d',
+        'try:',
+        '    d("base")',
+        'except Exception as e:',
+        '    print("base falhou:", e, file=sys.stderr)',
+        '    d("tiny")'
+      )
+      Start-LoggedProcess $venvPython @($whisperTmp) $Root (Join-Path $Root 'logs\voz.log') (Join-Path $Root 'logs\voz-error.log') 'Voz'
       Set-Content -Path $voiceStamp -Value 'ok'
     } catch {
       Say "Aviso: falha ao baixar Whisper ($($_.Exception.Message)). Continuando em modo offline." 'Yellow'
+    } finally {
+      Remove-Item $whisperTmp -Force -ErrorAction SilentlyContinue
     }
   }
 
   # Voz neural pt-BR masculina gratuita e redistribuivel (Piper CC0: pt_BR-faber-medium).
-  try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 } catch {}
   $voicesDir = Join-Path $Root 'voices'
   $piperOnnx = Join-Path $voicesDir 'pt_BR-faber-medium.onnx'
   $piperJson = Join-Path $voicesDir 'pt_BR-faber-medium.onnx.json'
@@ -357,14 +434,8 @@ try {
       $baseUrl = 'https://huggingface.co/rhasspy/piper-voices/resolve/main/pt/pt_BR/faber/medium'
       $onnxUrl = "$baseUrl/pt_BR-faber-medium.onnx?download=true"
       $jsonUrl = "$baseUrl/pt_BR-faber-medium.onnx.json?download=true"
-      $curlExe = Get-Command curl.exe -ErrorAction SilentlyContinue
-      if ($curlExe) {
-        Start-LoggedProcess $curlExe.Source @('-fL','--retry','3','--connect-timeout','15','-o',$piperOnnx,$onnxUrl) $Root (Join-Path $Root 'logs\piper-dl.log') (Join-Path $Root 'logs\piper-dl-error.log') 'Voz-ONNX'
-        Start-LoggedProcess $curlExe.Source @('-fL','--retry','3','--connect-timeout','15','-o',$piperJson,$jsonUrl) $Root (Join-Path $Root 'logs\piper-dl.log') (Join-Path $Root 'logs\piper-dl-error.log') 'Voz-JSON'
-      } else {
-        Invoke-WebRequest -Uri $onnxUrl -OutFile $piperOnnx -UseBasicParsing -TimeoutSec 180
-        Invoke-WebRequest -Uri $jsonUrl -OutFile $piperJson -UseBasicParsing -TimeoutSec 30
-      }
+      Download-File $onnxUrl $piperOnnx (Join-Path $Root 'logs\piper-onnx') 'Voz-ONNX' 240
+      Download-File $jsonUrl $piperJson (Join-Path $Root 'logs\piper-json') 'Voz-JSON' 45
       if (-not (Test-Path $piperOnnx) -or ((Get-Item $piperOnnx).Length -lt 10485760)) {
         throw 'Arquivo .onnx da voz veio incompleto.'
       }
@@ -379,7 +450,7 @@ try {
   if (-not (Test-Path $piperStamp) -and -not $reuseCurrent) {
     try {
       Say 'Verificando pacote de voz offline (piper-tts)...'
-      $chk = Start-Process -FilePath $venvPython -ArgumentList '-c','import piper' -WorkingDirectory $Root -Wait -PassThru -WindowStyle Hidden
+      $chk = Start-Process -FilePath $venvPython -ArgumentList @('-c',(Format-ProcArg 'import piper')) -WorkingDirectory $Root -Wait -PassThru -WindowStyle Hidden
       if ($chk.ExitCode -ne 0) {
         Start-LoggedProcess $uv.Source @('pip','install','--python',$venvPython,'--upgrade-strategy','only-if-needed','piper-tts') $Root (Join-Path $Root 'logs\piper.log') (Join-Path $Root 'logs\piper-error.log') 'Piper'
       }

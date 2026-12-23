@@ -26,7 +26,7 @@ _MODELS_DIR = _ROOT / "models"
 _ALLOWED_HOSTS = {"127.0.0.1", "localhost", "::1"}
 _START_TS = time.time()
 
-_API_VERSION = 5
+_API_VERSION = 6
 _LOOK = "orb"
 _VISION_ON = False
 _VISION_AT = 0.0
@@ -739,11 +739,19 @@ if _STATIC_DIR.exists():
         app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="assets")
 
 
+_NO_CACHE_HEADERS = {
+    "Cache-Control": "no-cache, no-store, must-revalidate",
+    "Pragma": "no-cache",
+    "Expires": "0",
+}
+_NO_CACHE_FILES = {"index.html", "sw.js", "registerSW.js", "manifest.webmanifest"}
+
+
 @app.get("/")
 def serve_root() -> Any:
     index = _STATIC_DIR / "index.html"
     if index.is_file():
-        return FileResponse(str(index))
+        return FileResponse(str(index), headers=_NO_CACHE_HEADERS)
     return JSONResponse(
         status_code=503,
         content={"error": "Interface ainda não compilada. Execute npm run build em Bernardo/frontend."},
@@ -757,8 +765,9 @@ def serve_spa(full_path: str) -> Any:
     if _STATIC_DIR.exists():
         candidate = (_STATIC_DIR / full_path).resolve()
         if str(candidate).startswith(str(_STATIC_DIR.resolve())) and candidate.is_file():
-            return FileResponse(str(candidate))
+            headers = _NO_CACHE_HEADERS if candidate.name in _NO_CACHE_FILES else None
+            return FileResponse(str(candidate), headers=headers)
         index = _STATIC_DIR / "index.html"
         if index.is_file():
-            return FileResponse(str(index))
+            return FileResponse(str(index), headers=_NO_CACHE_HEADERS)
     raise HTTPException(status_code=404, detail="Frontend não compilado.")
