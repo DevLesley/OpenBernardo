@@ -22,13 +22,16 @@ repetition_penalty = 1.0
 [agent]
 default_agent = "native_openhands"        # CodeAct-style agent
 max_turns = 10                            # Up to 10 tool-calling turns
-tools = "code_interpreter,web_search,file_read,calculator,think"
+tools = "code_interpreter,web_search,file_read,calculator,think,shell_exec"
 objective = "Answer questions accurately using available tools"
 context_from_memory = false               # No memory injection during eval
 
 # ═══════════════════════════════════════════════════════════════
 # PILLAR 3: Tools — MCP Interface
 # ═══════════════════════════════════════════════════════════════
+[tools]
+enabled = ["code_interpreter", "web_search", "file_read", "calculator", "think", "shell_exec"]
+
 [tools.storage]
 default_backend = "sqlite"
 db_path = "~/.openjarvis/memory.db"

@@ -20,7 +20,7 @@ export function XRayFooter({ usage, telemetry, isResearch = false }: Props) {
   // produced the answer) and label the response with the mode instead.
   const parts: string[] = [];
   if (isResearch) {
-    parts.push('Deep Research');
+    parts.push('Pesquisa Profunda');
   } else {
     if (telemetry?.engine) parts.push(telemetry.engine);
     if (telemetry?.model_id) parts.push(telemetry.model_id);
@@ -28,8 +28,8 @@ export function XRayFooter({ usage, telemetry, isResearch = false }: Props) {
   if (telemetry?.complexity_tier) parts.push(telemetry.complexity_tier);
   if (telemetry?.total_ms) parts.push(formatMs(telemetry.total_ms));
   if (usage && (usage.prompt_tokens || usage.completion_tokens)) {
-    parts.push(`${usage.prompt_tokens} input tokens`);
-    parts.push(`${usage.completion_tokens} output tokens`);
+    parts.push(`${usage.prompt_tokens} tokens de entrada`);
+    parts.push(`${usage.completion_tokens} tokens de saída`);
   }
 
   if (parts.length === 0 && !usage?.total_tokens) return null;
@@ -40,13 +40,13 @@ export function XRayFooter({ usage, telemetry, isResearch = false }: Props) {
   // Build expanded rows
   const rows: Array<{ label: string; value: string; color?: string }> = [];
   if (isResearch) {
-    rows.push({ label: 'Mode', value: 'Deep Research' });
+    rows.push({ label: 'Modo', value: 'Pesquisa Profunda' });
   } else if (telemetry?.engine) {
     const modelDetail = telemetry.model_id || '';
-    rows.push({ label: 'Engine', value: `${telemetry.engine}${modelDetail ? ` (${modelDetail})` : ''}` });
+    rows.push({ label: 'Motor', value: `${telemetry.engine}${modelDetail ? ` (${modelDetail})` : ''}` });
   }
   if (usage) {
-    const tokenParts = [`${usage.completion_tokens} generated`, `${usage.prompt_tokens} prompt`];
+    const tokenParts = [`${usage.completion_tokens} gerados`, `${usage.prompt_tokens} prompt`];
     // Estimate thinking tokens: if total generated >> visible output, the
     // difference is internal reasoning (e.g. Qwen3.5 thinking mode).
     if (telemetry?.tokens_per_sec && telemetry.total_ms && usage.completion_tokens > 50) {
@@ -55,28 +55,28 @@ export function XRayFooter({ usage, telemetry, isResearch = false }: Props) {
       );
       if (usage.completion_tokens > visibleEstimate * 1.5) {
         const thinking = usage.completion_tokens - visibleEstimate;
-        tokenParts.push(`~${thinking} thinking`);
+        tokenParts.push(`~${thinking} raciocínio`);
       }
     }
     rows.push({ label: 'Tokens', value: tokenParts.join(' \u00B7 ') });
   }
   if (telemetry?.complexity_tier) {
     rows.push({
-      label: 'Complexity',
+      label: 'Complexidade',
       value: `${telemetry.complexity_tier} (${telemetry.complexity_score?.toFixed(2)})`,
     });
   }
   if (telemetry?.suggested_max_tokens) {
-    rows.push({ label: 'Token budget', value: `${telemetry.suggested_max_tokens}` });
+    rows.push({ label: 'Limite de tokens', value: `${telemetry.suggested_max_tokens}` });
   }
   if (telemetry?.tokens_per_sec) {
-    rows.push({ label: 'Speed', value: `${Math.round(telemetry.tokens_per_sec)} tok/s` });
+    rows.push({ label: 'Velocidade', value: `${Math.round(telemetry.tokens_per_sec)} tok/s` });
   }
   if (telemetry?.ttft_ms != null || telemetry?.total_ms != null) {
     const latencyParts: string[] = [];
     if (telemetry.ttft_ms != null) latencyParts.push(`TTFT ${formatMs(telemetry.ttft_ms)}`);
     if (telemetry.total_ms != null) latencyParts.push(`Total ${formatMs(telemetry.total_ms)}`);
-    rows.push({ label: 'Latency', value: latencyParts.join(' \u00B7 ') });
+    rows.push({ label: 'Latência', value: latencyParts.join(' \u00B7 ') });
   }
 
   return (

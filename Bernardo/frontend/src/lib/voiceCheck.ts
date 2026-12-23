@@ -59,10 +59,10 @@ export async function isOwnerBlob(blob: Blob): Promise<Verdict> {
 /** What the window shows for an utterance it didn't act on. */
 export function ignoredNote(said: string, v: Verdict): string {
   return v.short
-    ? `Didn't act on “${said}”: too short to tell it's you. Say a bit more, like “yes, please, Ultron” or “no, cancel that”, or type it.`
-    : `Ignored “${said}” (not your voice).`;
+    ? `Não executei “${said}”: curto demais para confirmar que é você. Fale um pouco mais, como “sim, Bernardo” ou “não, cancela”, ou digite.`
+    : `Ignorei “${said}” (não parece ser sua voz).`;
 }
 
 /** Is this system line one of ignoredNote's? The transcript hides other system lines. */
 export const isIgnoredNote = (text: string): boolean =>
-  text.startsWith('Didn\'t act on “') || text.endsWith('(not your voice).');
+  text.startsWith('Não executei “') || text.endsWith('(não parece ser sua voz).');

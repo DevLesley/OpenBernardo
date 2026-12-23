@@ -34,9 +34,9 @@ export default defineConfig({
     VitePWA({
       registerType: 'autoUpdate',
       manifest: {
-        name: 'Ultron',
-        short_name: 'Ultron',
-        description: 'On-device AI assistant',
+        name: 'Bernardo',
+        short_name: 'Bernardo',
+        description: 'Assistente de IA local',
         theme_color: '#161618',
         background_color: '#161618',
         display: 'standalone',
@@ -73,7 +73,9 @@ export default defineConfig({
     },
   },
   server: {
-    port: 5173,
+    host: '0.0.0.0',
+    port: 3000,
+    allowedHosts: true,
     proxy: {
       // ws: true is required for the /v1/agents/events WebSocket. Without it
       // Vite proxies the HTTP request but not the upgrade, so the socket never

@@ -26,8 +26,8 @@ export const visionFrame: { grab: () => string | null } = { grab: () => null };
 // The two gestures. A gesture counts once it is seen in 4 of the last 6 frames with
 // score >= 0.6 from a hand close to the camera, then held for `hold` ms.
 const GESTURES: Record<string, { action: VisionGesture; label: string; done: string; hold: number; whenBusy: boolean }> = {
-  Open_Palm: { action: 'stop', label: '✋ Hold to stop', done: 'Stopped', hold: 600, whenBusy: true },
-  Pointing_Up: { action: 'ask', label: '☝ Hold to ask', done: 'Looking…', hold: 900, whenBusy: false },
+  Open_Palm: { action: 'stop', label: '✋ Segure para parar', done: 'Parado', hold: 600, whenBusy: true },
+  Pointing_Up: { action: 'ask', label: '☝ Segure para perguntar', done: 'Olhando…', hold: 900, whenBusy: false },
 };
 const TIPS = [4, 8, 12, 16, 20];
 
@@ -48,7 +48,7 @@ export function VisionMode({
   onGesture: (g: VisionGesture) => void;
   onFloat: (f: Float) => void;
   miniRef: MutableRefObject<(() => void) | null>;
-  /** Ultron is thinking or speaking: the open palm stops it. */
+  /** Bernardo está pensando ou falando: a palma aberta interrompe. */
   busy: boolean;
 }) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
@@ -76,6 +76,10 @@ export function VisionMode({
 
   // Camera on while vision mode is open; off (light goes out) the moment it closes.
   useEffect(() => {
+    if (!navigator.mediaDevices?.getUserMedia) {
+      setError('Câmera indisponível neste navegador ou contexto sem HTTPS.');
+      return;
+    }
     let mine: MediaStream | null = null;
     let dead = false;
     navigator.mediaDevices
@@ -84,7 +88,7 @@ export function VisionMode({
         if (dead) s.getTracks().forEach((t) => t.stop());
         else setStream((mine = s));
       })
-      .catch((e: Error) => setError(`Camera unavailable: ${e.message}`));
+      .catch((e: Error) => setError(`Câmera indisponível: ${e.message}`));
     return () => {
       dead = true;
       mine?.getTracks().forEach((t) => t.stop());
@@ -130,7 +134,7 @@ export function VisionMode({
         const st = w.document.createElement('style');
         st.textContent = PIP_CSS;
         w.document.head.append(st);
-        w.document.title = 'Ultron vision';
+        w.document.title = 'Bernardo — Visão';
         w.addEventListener('pagehide', () => {
           setPip(null);
           setFloat('none');
@@ -363,7 +367,7 @@ export function VisionMode({
     };
   }, [track, stream]);
 
-  const trackLabel = !track ? 'Gestures off' : trackState === 'on' ? 'Gestures on' : trackState === 'failed' ? 'Gestures failed' : 'Gestures loading…';
+  const trackLabel = !track ? 'Gestos desligados' : trackState === 'on' ? 'Gestos ligados' : trackState === 'failed' ? 'Falha nos gestos' : 'Carregando gestos…';
 
   return (
     <>
@@ -373,7 +377,7 @@ export function VisionMode({
         style={float === 'page' ? { left: pos.x, top: pos.y } : undefined}
         onPointerDown={drag}
         role="region"
-        aria-label="Vision mode camera"
+        aria-label="Câmera do modo visão"
       >
         <video
           ref={(v) => {
@@ -386,41 +390,41 @@ export function VisionMode({
         />
         <canvas ref={canvasRef} className="jv-vis-marks" aria-hidden />
         <div className="jv-vis-badge">
-          <span /> VISION · {stream ? 'camera on' : error ? 'no camera' : 'starting camera'}
+          <span /> VISÃO · {stream ? 'câmera ligada' : error ? 'sem câmera' : 'iniciando câmera'}
         </div>
         <div className="jv-vis-bar">
           {float === 'none' ? (
-            <button onClick={() => void mini()} title="Float the camera over other apps while Ultron works">
+            <button onClick={() => void mini()} title="Flutuar a câmera sobre outros apps enquanto o Bernardo trabalha">
               ⧉ Mini
             </button>
           ) : (
-            <button onClick={full}>⤢ Full screen</button>
+            <button onClick={full}>⤢ Tela cheia</button>
           )}
           {float === 'none' && (
-            <button onClick={() => setTrack((t) => !t)} aria-pressed={track} title="Hand gestures and object labels">
+            <button onClick={() => setTrack((t) => !t)} aria-pressed={track} title="Gestos com as mãos e detecção de objetos">
               {trackLabel}
             </button>
           )}
-          <button onClick={onExit}>✕ Exit vision</button>
+          <button onClick={onExit}>✕ Sair da visão</button>
         </div>
         {float === 'none' && track && trackState === 'on' && (
           <div className="jv-vis-help" aria-hidden>
-            <span>✋ hold while I talk: stop</span>
-            <span>☝ hold: “what is this?”</span>
+            <span>✋ segure enquanto eu falo: parar</span>
+            <span>☝ segure: “o que é isso?”</span>
           </div>
         )}
         {error && <p className="jv-vis-err">{error}</p>}
       </div>
-      {track && <iframe ref={frameRef} src="/vision-tracker/index.html" sandbox="allow-scripts" title="Vision tracker" hidden />}
+      {track && <iframe ref={frameRef} src="/vision-tracker/index.html" sandbox="allow-scripts" title="Rastreador de visão" hidden />}
       {pip &&
         createPortal(
           <div className="pip">
             <video ref={attach} autoPlay muted playsInline />
             <div className="pip-badge">
-              <span /> BERNARDO · VISAO
+              <span /> BERNARDO · VISÃO
             </div>
             <div className="pip-bar">
-              <button onClick={full}>⤢ Back</button>
+              <button onClick={full}>⤢ Voltar</button>
               <button onClick={onExit}>✕</button>
             </div>
           </div>,

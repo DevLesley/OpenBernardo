@@ -28,7 +28,7 @@ export function OptInModal({ onClose }: OptInModalProps) {
     fetchAnalyticsIdentity()
       .then((identity) => { if (active) setAnalyticsEnabled(identity.enabled); })
       .catch(() => {
-        if (active) setError('Could not load analytics. You can retry saving your choice.');
+        if (active) setError('Não foi possível carregar as análises. Você pode tentar salvar sua escolha novamente.');
       })
       .finally(() => { if (active) setAnalyticsLoading(false); });
     return () => { active = false; };
@@ -39,15 +39,15 @@ export function OptInModal({ onClose }: OptInModalProps) {
     const trimmed = name.trim();
     const trimmedEmail = email.trim();
     if (trimmed.length < 2 || trimmed.length > 30) {
-      setError('Please enter a display name with 2–30 characters.');
+      setError('Informe um nome de exibição com 2 a 30 caracteres.');
       return;
     }
     if (isProfane(trimmed)) {
-      setError('Please choose a different name.');
+      setError('Escolha um nome diferente.');
       return;
     }
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmedEmail)) {
-      setError('Please enter a valid email address.');
+      setError('Informe um endereço de e-mail válido.');
       return;
     }
     setError('');
@@ -57,9 +57,9 @@ export function OptInModal({ onClose }: OptInModalProps) {
       setAnalyticsEnabled(enableAnalytics);
       setOptIn(true, trimmed, trimmedEmail);
       setJoined(true);
-      setStatus(enableAnalytics ? 'Usage analytics enabled.' : 'Usage analytics are off.');
+      setStatus(enableAnalytics ? 'Análises de uso ativadas.' : 'Análises de uso desativadas.');
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : 'Could not save your sharing choice.');
+      setError(cause instanceof Error ? cause.message : 'Não foi possível salvar sua escolha de compartilhamento.');
     } finally {
       setSaving(false);
     }
@@ -72,10 +72,10 @@ export function OptInModal({ onClose }: OptInModalProps) {
     try {
       await saveAnalyticsPreference(enabled);
       setAnalyticsEnabled(enabled);
-      setStatus(enabled ? 'Usage analytics enabled.' : 'Usage analytics are off.');
+      setStatus(enabled ? 'Análises de uso ativadas.' : 'Análises de uso desativadas.');
       if (close) onClose();
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : 'Could not save your analytics choice.');
+      setError(cause instanceof Error ? cause.message : 'Não foi possível salvar sua escolha de análise.');
     } finally {
       setSaving(false);
     }
@@ -130,7 +130,7 @@ export function OptInModal({ onClose }: OptInModalProps) {
       >
         <button
           type="button"
-          aria-label="Close sharing choices"
+          aria-label="Fechar opções de compartilhamento"
           onClick={onClose}
           disabled={saving}
           className="absolute right-3 top-3 p-1.5 rounded-lg cursor-pointer"
@@ -143,11 +143,11 @@ export function OptInModal({ onClose }: OptInModalProps) {
             style={{ background: 'var(--color-accent-subtle)', color: 'var(--color-accent)' }}
           ><Trophy size={20} /></div>
           <h2 id="sharing-modal-title" className="text-xl font-semibold" style={{ color: 'var(--color-text)' }}>
-            Share your savings
+            Compartilhe sua economia
           </h2>
         </div>
         <p className="text-sm leading-relaxed mb-3" style={{ color: 'var(--color-text-secondary)' }}>
-          Share your savings on the leaderboard.
+          Compartilhe sua economia no ranking.
         </p>
 
         {error && <p role="alert" className="text-xs mb-3" style={{ color: 'var(--color-error)' }}>{error}</p>}
@@ -161,7 +161,7 @@ export function OptInModal({ onClose }: OptInModalProps) {
           >
             <div>
               <label htmlFor="sharing-display-name" className="block text-xs mb-1.5" style={{ color: 'var(--color-text-secondary)' }}>
-                Display name (public)
+                Nome de exibição (público)
               </label>
               <input
                 id="sharing-display-name"
@@ -170,7 +170,7 @@ export function OptInModal({ onClose }: OptInModalProps) {
                 disabled={saving}
                 maxLength={30}
                 onChange={(event) => { setName(event.target.value); setError(''); }}
-                placeholder="Your leaderboard name"
+                placeholder="Seu nome no ranking"
                 className="w-full rounded-lg px-3 py-2 text-base sm:text-sm"
                 style={inputStyle}
                 autoFocus
@@ -178,7 +178,7 @@ export function OptInModal({ onClose }: OptInModalProps) {
             </div>
             <div>
               <label htmlFor="sharing-contact-email" className="block text-xs mb-1.5" style={{ color: 'var(--color-text-secondary)' }}>
-                Email (not displayed)
+                E-mail (não exibido)
               </label>
               <input
                 id="sharing-contact-email"
@@ -186,7 +186,7 @@ export function OptInModal({ onClose }: OptInModalProps) {
                 value={email}
                 disabled={saving}
                 onChange={(event) => { setEmail(event.target.value); setError(''); }}
-                placeholder="you@example.com"
+                placeholder="voce@exemplo.com"
                 className="w-full rounded-lg px-3 py-2 text-base sm:text-sm"
                 style={inputStyle}
               />
@@ -196,25 +196,25 @@ export function OptInModal({ onClose }: OptInModalProps) {
 
         <div className="text-xs leading-relaxed mb-3" style={{ color: 'var(--color-text-secondary)' }}>
           <p className="mb-1">
-            Optional analytics sends usage counts, timings, errors, environment metadata,
-            and a random ID to PostHog.
+            As análises opcionais enviam contagens de uso, tempos, erros, metadados do ambiente
+            e um ID aleatório para o PostHog.
           </p>
           <p>
-            Leaderboard entries send your name, email, and savings to Supabase.
-            Your name and savings are public; email is not displayed.
+            As entradas do ranking enviam seu nome, e-mail e economia para o Supabase.
+            Seu nome e economia são públicos; o e-mail não é exibido.
           </p>
           <a
             href="https://codeWithNitish01.github.io/OpenUltron/telemetry/"
             target="_blank"
             rel="noreferrer"
             className="inline-block underline mt-1"
-          >Privacy details</a>
+          >Detalhes de privacidade</a>
         </div>
 
         {joined ? (
           <div className="space-y-2">
             <p className="text-sm mb-3" style={{ color: 'var(--color-text)' }}>
-              Leaderboard sharing enabled · Analytics {analyticsEnabled ? 'on' : 'off'}
+              Compartilhamento no ranking ativado · Análises {analyticsEnabled ? 'ativadas' : 'desativadas'}
             </p>
             <button
               type="button"
@@ -222,16 +222,16 @@ export function OptInModal({ onClose }: OptInModalProps) {
               disabled={busy}
               className={buttonClass + ' w-full'}
               style={primaryStyle}
-            >{saving ? 'Saving…' : analyticsEnabled ? 'Disable analytics' : 'Enable analytics'}</button>
+            >{saving ? 'Salvando…' : analyticsEnabled ? 'Desativar análises' : 'Ativar análises'}</button>
             <div className="grid grid-cols-2 gap-2">
-              <button type="button" onClick={onClose} disabled={saving} className={buttonClass} style={{ color: 'var(--color-text)' }}>Done</button>
+              <button type="button" onClick={onClose} disabled={saving} className={buttonClass} style={{ color: 'var(--color-text)' }}>Concluir</button>
               <button
                 type="button"
                 onClick={() => { setOptIn(false, '', ''); setJoined(false); onClose(); }}
                 disabled={saving}
                 className={buttonClass}
                 style={{ color: 'var(--color-text-secondary)' }}
-              >Stop leaderboard updates</button>
+              >Parar atualizações no ranking</button>
             </div>
           </div>
         ) : (
@@ -242,13 +242,13 @@ export function OptInModal({ onClose }: OptInModalProps) {
               disabled={busy}
               className={buttonClass + ' w-full'}
               style={primaryStyle}
-            >{saving ? 'Saving…' : 'Enable analytics & join leaderboard'}</button>
+            >{saving ? 'Salvando…' : 'Ativar análises e entrar no ranking'}</button>
             <div className="grid grid-cols-2 gap-2">
               <button type="submit" form="sharing-entry-form" disabled={busy} className={buttonClass} style={{ color: 'var(--color-text)' }}>
-                Join leaderboard only
+                Entrar apenas no ranking
               </button>
               <button type="button" onClick={() => void handleAnalytics(true, true)} disabled={busy} className={buttonClass} style={{ color: 'var(--color-text)' }}>
-                Enable analytics only
+                Ativar apenas análises
               </button>
             </div>
             <button
@@ -257,7 +257,7 @@ export function OptInModal({ onClose }: OptInModalProps) {
               disabled={busy}
               className={buttonClass + ' w-full border'}
               style={{ color: 'var(--color-text)', borderColor: 'var(--color-border)' }}
-            >Continue without sharing</button>
+            >Continuar sem compartilhar</button>
           </div>
         )}
       </div>

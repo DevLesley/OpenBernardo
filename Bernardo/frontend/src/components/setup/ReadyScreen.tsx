@@ -10,33 +10,33 @@ function getStarterQueries(connectedSources: string[]): string[] {
   const has = (id: string) => connectedSources.includes(id);
 
   if (has('gmail') || has('gmail_imap')) {
-    queries.push('What emails need my attention today?');
+    queries.push('Quais e-mails precisam da minha atenção hoje?');
   }
   if (has('gcalendar')) {
-    queries.push("What's on my calendar this week?");
+    queries.push('O que está na minha agenda esta semana?');
   }
   if (has('slack')) {
-    queries.push('Summarize important Slack messages from yesterday');
+    queries.push('Resuma as mensagens importantes do Slack de ontem');
   }
   if (has('gdrive') || has('notion') || has('obsidian')) {
-    queries.push('Find my notes about project planning');
+    queries.push('Encontre minhas anotações sobre planejamento de projetos');
   }
   if (has('imessage')) {
-    queries.push('What have I been texting about lately?');
+    queries.push('Sobre o que tenho conversado por mensagem ultimamente?');
   }
   if (has('gcontacts')) {
-    queries.push('Who are my most frequent collaborators?');
+    queries.push('Quem são meus colaboradores mais frequentes?');
   }
   if (has('granola')) {
-    queries.push('Summarize my recent meeting notes');
+    queries.push('Resuma minhas anotações recentes de reuniões');
   }
 
   // Fallback defaults
   if (queries.length === 0) {
     return [
-      'What should I focus on today?',
-      'Summarize my recent activity',
-      'Help me draft a quick update',
+      'No que devo focar hoje?',
+      'Resuma minha atividade recente',
+      'Ajude-me a rascunhar uma atualização rápida',
     ];
   }
 
@@ -108,13 +108,13 @@ export function ReadyScreen({
       {/* Headline */}
       <div>
         <h2 className="text-2xl font-bold mb-2" style={{ color: 'var(--color-text)' }}>
-          You're all set!
+          Tudo pronto!
         </h2>
         <p className="text-sm max-w-sm" style={{ color: 'var(--color-text-secondary)' }}>
           {connectedCards.length > 0
-            ? `Connected ${connectedCards.length} source${connectedCards.length !== 1 ? 's' : ''}: ${connectedCards.map((c) => c!.display_name).join(', ')}.`
-            : 'Your personal AI is ready to help.'}
-          {' '}Ask anything about your work and life.
+            ? `${connectedCards.length} fonte${connectedCards.length !== 1 ? 's' : ''} conectada${connectedCards.length !== 1 ? 's' : ''}: ${connectedCards.map((c) => c!.display_name).join(', ')}.`
+            : 'Sua IA pessoal está pronta para ajudar.'}
+          {' '}Pergunte qualquer coisa sobre seu trabalho e seu dia a dia.
         </p>
       </div>
 
@@ -122,7 +122,7 @@ export function ReadyScreen({
       <div className="w-full max-w-sm flex flex-col gap-2">
         <p className="text-xs font-semibold uppercase tracking-wider mb-1 text-left"
           style={{ color: 'var(--color-text-tertiary)' }}>
-          Try asking
+          Experimente perguntar
         </p>
         {starters.map((q) => (
           <StarterCard key={q} query={q} onSelect={onStart} />
@@ -135,7 +135,7 @@ export function ReadyScreen({
         className="px-8 py-3 rounded-xl font-semibold text-sm transition-all"
         style={{ background: 'var(--color-accent)', color: 'var(--color-on-accent)' }}
       >
-        Open Chat
+        Abrir Chat
       </button>
     </div>
   );

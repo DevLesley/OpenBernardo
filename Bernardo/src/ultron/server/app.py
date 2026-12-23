@@ -1,586 +1,482 @@
-"""FastAPI application factory for the Ultron API server."""
+"""FastAPI local server for Bernardo (serves the HUD, model discovery, and PC control)."""
 
 from __future__ import annotations
 
-import logging
+import json
 import os
-import pathlib
-import threading
+import platform
 import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Any
 
-from fastapi import FastAPI
-from fastapi.responses import FileResponse
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
 
-from ultron.server.analytics_routes import (
-    configure_analytics,
-    stop_analytics,
+from ultron.server import pc_control, ultron_brain
+
+_ROOT = Path(__file__).resolve().parents[3]
+_STATIC_DIR = Path(__file__).resolve().parent / "static"
+_MODELS_DIR = _ROOT / "models"
+_ALLOWED_HOSTS = {"127.0.0.1", "localhost", "::1"}
+_START_TS = time.time()
+
+_LOOK = "orb"
+_VISION_ON = False
+_VISION_AT = 0.0
+_VISION_MINI = False
+_SENTINEL_ON = False
+_LAST_HUD_PING = 0.0
+
+app = FastAPI(title="Bernardo Local API", version="1.0.0")
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[
+        "http://127.0.0.1:8000",
+        "http://localhost:8000",
+        "http://127.0.0.1:3000",
+        "http://localhost:3000",
+        "http://127.0.0.1:5173",
+        "http://localhost:5173",
+    ],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
 )
-from ultron.server.analytics_routes import (
-    router as analytics_router,
-)
-from ultron.server.api_routes import include_all_routes
-from ultron.server.comparison import comparison_router
-from ultron.server.connectors_router import create_connectors_router
-from ultron.server.dashboard import dashboard_router
-from ultron.server.digest_routes import create_digest_router
-from ultron.server.research_router import router as research_router
-from ultron.server.routes import router
-from ultron.server.upload_router import router as upload_router
-
-logger = logging.getLogger(__name__)
-_MANAGED_SHUTDOWN_GRACE_SECONDS = 0.25
-_MANAGED_SHUTDOWN_DRAIN_SECONDS = 10.0
 
 
-def _restore_sendblue_bindings(app: FastAPI) -> None:
-    """Restore SendBlue channel bindings from the database on startup.
+def _check_localhost(request: Request) -> None:
+    """Block cross-site / DNS-rebinding requests from controlling the local PC."""
+    host = (request.headers.get("host") or "").split(":", 1)[0].strip().lower()
+    if host and host not in _ALLOWED_HOSTS:
+        raise HTTPException(status_code=403, detail="Host não permitido.")
+    origin = request.headers.get("origin")
+    if origin:
+        from urllib.parse import urlparse
 
-    If a SendBlue binding was created via the Messaging tab and the server
-    restarts, this ensures the ChannelBridge + DeepResearchAgent are wired
-    up so incoming webhooks continue to work.
-    """
+        origin_host = (urlparse(origin).hostname or "").lower()
+        if origin_host not in _ALLOWED_HOSTS:
+            raise HTTPException(status_code=403, detail="Origem não permitida.")
+
+
+def _discover_gguf_models() -> list[dict[str, Any]]:
+    models: list[dict[str, Any]] = []
+    if _MODELS_DIR.exists():
+        for path in sorted(_MODELS_DIR.rglob("*.gguf")):
+            rel = path.relative_to(_MODELS_DIR).as_posix()
+            models.append(
+                {
+                    "id": rel,
+                    "object": "model",
+                    "created": int(path.stat().st_mtime),
+                    "owned_by": "llamacpp",
+                    "size_bytes": path.stat().st_size,
+                }
+            )
+    return models
+
+
+def _probe_engine_models(url: str, owner: str) -> list[dict[str, Any]]:
     try:
-        mgr = getattr(app.state, "agent_manager", None)
-        if mgr is None:
-            return
-
-        # Check all agents for sendblue bindings
-        for agent in mgr.list_agents():
-            agent_id = agent.get("id", agent.get("agent_id", ""))
-            bindings = mgr.list_channel_bindings(agent_id)
-            for b in bindings:
-                if b.get("channel_type") != "sendblue":
-                    continue
-                config = b.get("config", {})
-                api_key_id = config.get("api_key_id", "")
-                api_secret_key = config.get("api_secret_key", "")
-                from_number = config.get("from_number", "")
-                if not api_key_id or not api_secret_key:
-                    continue
-
-                from ultron.channels.sendblue import SendBlueChannel
-
-                sb = SendBlueChannel(
-                    api_key_id=api_key_id,
-                    api_secret_key=api_secret_key,
-                    from_number=from_number,
+        req = urllib.request.Request(f"{url.rstrip('/')}/v1/models", method="GET")
+        with urllib.request.urlopen(req, timeout=1.5) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        out = []
+        for item in data.get("data", []):
+            mid = item.get("id")
+            if mid:
+                out.append(
+                    {
+                        "id": mid,
+                        "object": "model",
+                        "created": item.get("created", int(_START_TS)),
+                        "owned_by": owner,
+                    }
                 )
-                sb.connect()
-                app.state.sendblue_channel = sb
-
-                # Create ChannelBridge if none exists
-                bridge = getattr(app.state, "channel_bridge", None)
-                if bridge and hasattr(bridge, "_channels"):
-                    bridge._channels["sendblue"] = sb
-                else:
-                    from ultron.server.channel_bridge import ChannelBridge
-                    from ultron.server.session_store import SessionStore
-
-                    session_store = SessionStore()
-                    engine = getattr(app.state, "engine", None)
-                    dr_agent = None
-                    if engine:
-                        from ultron.server.agent_manager_routes import (
-                            _build_deep_research_tools,
-                        )
-
-                        tools = _build_deep_research_tools(engine=engine, model="")
-                        if tools:
-                            from ultron.agents.deep_research import (
-                                DeepResearchAgent,
-                            )
-
-                            model_name = getattr(app.state, "model", "") or getattr(
-                                engine, "_model", ""
-                            )
-                            dr_agent = DeepResearchAgent(
-                                engine=engine,
-                                model=model_name,
-                                tools=tools,
-                                bus=getattr(app.state, "bus", None),
-                                capability_policy=getattr(
-                                    app.state, "capability_policy", None
-                                ),
-                                rate_limiter=getattr(app.state, "rate_limiter", None),
-                                agent_id=agent_id,
-                            )
-
-                    bus = getattr(app.state, "bus", None)
-                    if bus is None:
-                        from ultron.core.events import EventBus
-
-                        bus = EventBus()
-
-                    app.state.channel_bridge = ChannelBridge(
-                        channels={"sendblue": sb},
-                        session_store=session_store,
-                        bus=bus,
-                        agent_manager=mgr,
-                        deep_research_agent=dr_agent,
-                    )
-
-                logger.info(
-                    "Restored SendBlue channel binding: %s",
-                    from_number,
-                )
-                return  # Only need one SendBlue binding
-    except Exception as exc:
-        logger.debug("SendBlue binding restore skipped: %s", exc)
+        return out
+    except (urllib.error.URLError, TimeoutError, ValueError):
+        return []
 
 
-# No-cache headers applied to static file responses
-_NO_CACHE_HEADERS = {
-    "Cache-Control": "no-cache, no-store, must-revalidate",
-    "Pragma": "no-cache",
-    "Expires": "0",
-}
+# ---------------------------------------------------------------------------
+# Health, info, models, dashboard stubs
+# ---------------------------------------------------------------------------
 
 
-class _NoCacheStaticFiles(StaticFiles):
-    """StaticFiles subclass that adds no-cache headers to every response."""
-
-    async def __call__(self, scope, receive, send):
-        async def _send_with_headers(message):
-            if message["type"] == "http.response.start":
-                extra = [(k.encode(), v.encode()) for k, v in _NO_CACHE_HEADERS.items()]
-                # Remove etag and last-modified
-                existing = [
-                    (k, v)
-                    for k, v in message.get("headers", [])
-                    if k.lower() not in (b"etag", b"last-modified")
-                ]
-                message = {**message, "headers": existing + extra}
-            await send(message)
-
-        await super().__call__(scope, receive, _send_with_headers)
+@app.get("/health")
+def health() -> dict[str, Any]:
+    return {
+        "status": "ok",
+        "service": "bernardo",
+        "platform": platform.system(),
+        "uptime_seconds": round(time.time() - _START_TS, 1),
+    }
 
 
-def create_app(
-    engine,
-    model: str,
-    *,
-    agent=None,
-    bus=None,
-    engine_name: str = "",
-    agent_name: str = "",
-    channel_bridge=None,
-    config=None,
-    memory_backend=None,
-    own_memory_backend: bool = False,
-    memory_service=None,
-    speech_backend=None,
-    agent_manager=None,
-    agent_scheduler=None,
-    mcp_tools=None,
-    mcp_clients=None,
-    capability_policy=None,
-    rate_limiter=None,
-    audit_logger=None,
-    api_key: str = "",
-    webhook_config: dict | None = None,
-    cors_origins: list[str] | None = None,
-) -> FastAPI:
-    """Create and configure the FastAPI application.
+@app.get("/v1/info")
+def info() -> dict[str, Any]:
+    gguf = _discover_gguf_models()
+    return {
+        "name": "Bernardo",
+        "version": "1.0.0",
+        "engine": "llamacpp",
+        "host": "127.0.0.1",
+        "port": int(os.environ.get("ULTRON_PORT", "8000")),
+        "models_count": len(gguf),
+        "pc_control": True,
+    }
 
-    Parameters
-    ----------
-    engine:
-        The inference engine to use for completions.
-    model:
-        Default model name.
-    agent:
-        Optional agent instance for agent-mode completions.
-    bus:
-        Optional event bus for telemetry.
-    channel_bridge:
-        Optional channel bridge for multi-platform messaging.
-    config:
-        Optional UltronConfig for other settings.
-    """
-    original_engine = engine
-    security_enabled = config is not None and getattr(
-        getattr(config, "security", None), "enabled", False
+
+@app.get("/v1/models")
+def list_models() -> dict[str, Any]:
+    items = _probe_engine_models(
+        os.environ.get("LLAMA_SERVER_URL", "http://127.0.0.1:11436"), "llamacpp"
     )
-    if security_enabled:
-        if bus is None:
-            from ultron.core.events import EventBus
+    items.extend(_probe_engine_models("http://127.0.0.1:11435", "ollama"))
+    seen = {m["id"] for m in items}
+    for m in _discover_gguf_models():
+        if m["id"] not in seen:
+            items.append(m)
+            seen.add(m["id"])
+    return {"object": "list", "data": items}
 
-            bus = EventBus(record_history=False)
-        if any(
-            primitive is None
-            for primitive in (capability_policy, rate_limiter, audit_logger)
-        ):
-            # Programmatic factory callers must receive the same config-driven
-            # enforcement as ``ultron serve``. Explicitly injected primitives
-            # remain authoritative; only missing pieces are derived.
-            from ultron.security import setup_security
 
-            derived_security = setup_security(config, engine, bus)
-            engine = derived_security.engine
-            if capability_policy is None:
-                capability_policy = derived_security.capability_policy
-            if rate_limiter is None:
-                rate_limiter = derived_security.rate_limiter
-            if audit_logger is None:
-                audit_logger = derived_security.audit_logger
+@app.get("/v1/recommended-model")
+def recommended_model() -> dict[str, str]:
+    gguf = _discover_gguf_models()
+    if gguf:
+        return {"model": gguf[0]["id"], "reason": "Modelo local encontrado em models/."}
+    return {"model": "", "reason": "Coloque um arquivo .gguf na pasta models/."}
 
-    # A pre-built tool-using agent is part of the factory's remote execution
-    # surface too. Fill only missing executor fields so explicit per-agent
-    # wiring remains authoritative.
-    if agent is not None and getattr(agent, "_engine", None) is original_engine:
-        agent._engine = engine
-    from ultron.security.runtime import wire_agent_security
 
-    wire_agent_security(
-        agent,
-        bus=bus,
-        capability_policy=capability_policy,
-        rate_limiter=rate_limiter,
-        agent_id=(
-            agent_name
-            or getattr(agent, "_runtime_agent_id", "")
-            or getattr(agent, "agent_id", "")
-        ),
-        overwrite=False,
-        synchronize_runtime_cache=True,
-    )
+@app.get("/v1/savings")
+def savings() -> dict[str, Any]:
+    return {
+        "total_calls": 0,
+        "total_tokens": 0,
+        "per_provider": [],
+        "token_counting_version": 1,
+    }
 
-    app = FastAPI(
-        title="Ultron API",
-        description="OpenAI-compatible API server for Ultron",
-        version="0.1.0",
-    )
 
-    from fastapi.middleware.cors import CORSMiddleware
+@app.get("/v1/telemetry/energy")
+def telemetry_energy() -> dict[str, Any]:
+    return {"samples": [], "total_energy_wh": 0}
 
-    # Allow deployments to pin the exact browser origins via
-    # OPENJARVIS_CORS_ORIGINS (comma-separated). On an exposed server this
-    # should be set to your real frontend origin(s) only — never "*", which
-    # combined with allow_credentials=True would let any website call the API
-    # in the user's authenticated context.
-    _env_origins = os.environ.get("OPENJARVIS_CORS_ORIGINS", "").strip()
-    if cors_origins is not None:
-        _origins = cors_origins
-    elif _env_origins:
-        _origins = [o.strip() for o in _env_origins.split(",") if o.strip()]
-    else:
-        _origins = [
-            "http://localhost:5173",
-            "http://127.0.0.1:5173",
-            "http://localhost:5174",
-            "http://127.0.0.1:5174",
-            # Tauri 2 production webview origins:
-            #   macOS / Linux / iOS  -> tauri://localhost
-            #   Windows / Android    -> http://tauri.localhost (default),
-            #                           https://tauri.localhost when
-            #                           windows.useHttpsScheme is enabled
-            "tauri://localhost",
-            "http://tauri.localhost",
-            "https://tauri.localhost",
+
+@app.get("/v1/telemetry/stats")
+def telemetry_stats() -> dict[str, Any]:
+    return {"total_calls": 0, "total_tokens": 0, "avg_latency_ms": 0}
+
+
+@app.get("/v1/traces")
+def traces() -> dict[str, Any]:
+    return {"traces": []}
+
+
+@app.get("/v1/approvals/pending")
+def pending_approvals() -> dict[str, Any]:
+    return {"actions": []}
+
+
+@app.get("/v1/managed-agents")
+def managed_agents() -> dict[str, Any]:
+    return {"agents": []}
+
+
+@app.get("/v1/templates")
+def templates() -> dict[str, Any]:
+    return {"templates": []}
+
+
+@app.get("/v1/connectors")
+def connectors() -> dict[str, Any]:
+    return {"connectors": []}
+
+
+@app.get("/v1/tools")
+def tools() -> dict[str, Any]:
+    return {
+        "tools": [
+            {
+                "name": "open_app",
+                "description": "Abrir aplicativos instalados no PC",
+                "category": "pc",
+                "source": "tool",
+                "requires_credentials": False,
+                "credential_keys": [],
+                "configured": True,
+            },
+            {
+                "name": "open_website",
+                "description": "Abrir sites (http/https) no navegador padrão",
+                "category": "pc",
+                "source": "tool",
+                "requires_credentials": False,
+                "credential_keys": [],
+                "configured": True,
+            },
+            {
+                "name": "desktop_control",
+                "description": "Mover mouse, clicar, digitar texto, rolar e usar atalhos",
+                "category": "pc",
+                "source": "tool",
+                "requires_credentials": False,
+                "credential_keys": [],
+                "configured": True,
+            },
+            {
+                "name": "desktop_screenshot",
+                "description": "Capturar a tela atual",
+                "category": "pc",
+                "source": "tool",
+                "requires_credentials": False,
+                "credential_keys": [],
+                "configured": True,
+            },
         ]
-    # Defense in depth: a literal "*" with credentials is unsafe. Refuse it.
-    _origins = [o for o in _origins if o != "*"]
-    # Store dependencies in app state
-    app.state.engine = engine
-    app.state.model = model
-    app.state.agent = agent
-    app.state.bus = bus
-    app.state.engine_name = engine_name
-    app.state.agent_name = agent_name or (
-        getattr(agent, "agent_id", None) if agent else None
-    )
-    app.state.channel_bridge = channel_bridge
-    app.state.config = config
-    app.state._memory_backend_lock = threading.Lock()
-    app.state.memory_backend = memory_backend
-    app.state._owns_memory_backend = bool(own_memory_backend)
-    app.state.memory_service = memory_service
-    app.state.speech_backend = speech_backend
-    app.state.agent_manager = agent_manager
-    app.state.agent_scheduler = agent_scheduler
-    # Security primitives for the managed-agent HTTP/SSE routes
-    # (agent_manager_routes.py). Previously never passed here at all, so
-    # every managed agent reached over the network ran with no RBAC gate,
-    # no rate limiting, and no audit trail regardless of config.
-    app.state.capability_policy = capability_policy
-    app.state.rate_limiter = rate_limiter
-    app.state.audit_logger = audit_logger
-    app.state.mcp_tools = list(mcp_tools or [])
-    app.state._mcp_discovery_lock = threading.Lock()
-    app.state._mcp_clients_lock = threading.Lock()
-    app.state._mcp_clients = list(mcp_clients or [])
-    app.state._managed_worker_lock = threading.Lock()
-    app.state._managed_workers: set[threading.Thread] = set()
-    app.state._managed_runtime_stopping = False
-    app.state.session_start = time.time()
-    # Exposed so WebSocket handlers can authenticate the handshake (the HTTP
-    # AuthMiddleware never sees WS upgrade requests). Empty = auth disabled.
-    app.state.api_key = api_key
+    }
 
-    @app.on_event("shutdown")
-    async def _shutdown_managed_runtime() -> None:
-        # Quiesce every producer before touching the shared MCP pool. Route
-        # workers are registered under this lock, so none can slip in after
-        # the snapshot. The scheduler has a two-phase stop because closing an
-        # MCP transport may be what releases an in-flight tick.
-        with app.state._managed_worker_lock:
-            app.state._managed_runtime_stopping = True
-            managed_workers = list(app.state._managed_workers)
 
-        # Stop external listener threads before draining ticks or closing the
-        # shared MCP pool. Channel callbacks are wired to that same pool by
-        # ``serve`` and otherwise could race teardown or survive app restart.
-        channel_bridge = getattr(app.state, "channel_bridge", None)
-        disconnect_channels = getattr(channel_bridge, "disconnect", None)
-        if callable(disconnect_channels):
-            try:
-                disconnect_channels()
-            except Exception:
-                logger.debug("Channel bridge shutdown failed", exc_info=True)
+@app.get("/v1/memory/config")
+def memory_config() -> dict[str, Any]:
+    return {
+        "backend": "none",
+        "available": False,
+        "detail": "Memória opcional não configurada neste perfil leve.",
+        "context_from_memory": False,
+        "context_top_k": 5,
+        "context_min_score": 0.5,
+        "context_max_tokens": 512,
+    }
 
-        def _join_workers(timeout: float) -> None:
-            deadline = time.monotonic() + timeout
-            for thread in managed_workers:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    break
-                thread.join(timeout=remaining)
 
-        scheduler = getattr(app.state, "agent_scheduler", None)
-        scheduler_wait = None
-        scheduler_drained = True
-        if scheduler is not None:
-            try:
-                request_stop = getattr(scheduler, "request_stop", None)
-                wait_stopped = getattr(scheduler, "wait_stopped", None)
-                if callable(request_stop) and callable(wait_stopped):
-                    request_stop()
-                    scheduler_wait = wait_stopped
-                    scheduler_drained = bool(
-                        wait_stopped(timeout=_MANAGED_SHUTDOWN_GRACE_SECONDS)
-                    )
-                else:
-                    scheduler.stop()
-                    scheduler_drained = not bool(
-                        getattr(scheduler, "is_running", False)
-                    )
-            except Exception:
-                scheduler_drained = False
-                logger.debug("Agent scheduler shutdown failed", exc_info=True)
+@app.get("/v1/memory/stats")
+def memory_stats() -> dict[str, Any]:
+    return {"entries": 0, "backend": "none", "status": "not_configured"}
 
-        # Give normal work a brief chance to finish before cancellation.
-        _join_workers(timeout=_MANAGED_SHUTDOWN_GRACE_SECONDS)
-        with app.state._mcp_clients_lock:
-            mcp_clients_to_close = list(app.state._mcp_clients)
-        for client in mcp_clients_to_close:
-            try:
-                client.close()
-            except Exception:
-                logger.debug("MCP client shutdown failed", exc_info=True)
 
-        # Transport closure interrupts blocked MCP reads. Drain the workers a
-        # second time so shutdown does not return while they still own runtime
-        # state. Any stragglers can no longer issue transport requests because
-        # MCPClient marks itself closed before closing its transport.
-        if scheduler_wait is not None:
-            try:
-                scheduler_drained = bool(
-                    scheduler_wait(timeout=_MANAGED_SHUTDOWN_DRAIN_SECONDS)
-                )
-            except Exception:
-                scheduler_drained = False
-                logger.debug("Agent scheduler drain failed", exc_info=True)
-        _join_workers(timeout=_MANAGED_SHUTDOWN_DRAIN_SECONDS)
-        alive = [thread.name for thread in managed_workers if thread.is_alive()]
-        if alive:
-            logger.warning("Managed workers did not stop during shutdown: %s", alive)
+@app.get("/v1/speech/health")
+def speech_health() -> dict[str, Any]:
+    return {"available": False, "reason": "Use o microfone do navegador ou instale faster-whisper."}
 
-        # A backend created by ``serve`` or lazily by a managed route belongs
-        # to this app process. Close it only after every tracked consumer has
-        # been drained; injected/borrowed backends remain the caller's concern.
-        owned_memory_backend = None
-        runtime_drained = scheduler_drained and not alive
-        if runtime_drained:
-            with app.state._memory_backend_lock:
-                if app.state._owns_memory_backend:
-                    owned_memory_backend = app.state.memory_backend
-                    app.state.memory_backend = None
-                    app.state._owns_memory_backend = False
-        else:
-            # A live worker may itself hold _memory_backend_lock while opening
-            # the backend. Respect the bounded shutdown deadline: do not wait
-            # on that lock or mutate ownership until every consumer is gone.
-            logger.warning(
-                "Skipping memory backend cleanup because managed runtime "
-                "consumers did not stop"
-            )
-        close_memory = getattr(owned_memory_backend, "close", None)
-        if callable(close_memory):
-            try:
-                close_memory()
-            except Exception:
-                logger.debug("Memory backend shutdown failed", exc_info=True)
 
-    # Wire up trace store if traces are enabled.
-    #
-    # We deliberately do NOT subscribe the trace store to the bus. The chat
-    # endpoints persist through a TraceCollector that calls store.save()
-    # directly (mirroring system/orchestrator.py), and the collector ALSO
-    # publishes TRACE_COMPLETE. A store subscribed to that same bus would
-    # therefore save every agent trace twice — the second INSERT hitting the
-    # UNIQUE constraint on trace_id (a 500 on every completion). Keeping the
-    # collector the single writer is what makes the dual code path safe; only
-    # the telemetry store is bus-subscribed (see system/builder.py).
-    app.state.trace_store = None
-    try:
-        from ultron.core.config import load_config
-        from ultron.traces.store import TraceStore
+@app.get("/v1/speech/tts/health")
+def tts_health() -> dict[str, Any]:
+    return {"available": False, "reason": "Use a voz do navegador."}
 
-        cfg = config if config is not None else load_config()
-        if cfg.traces.enabled:
-            app.state.trace_store = TraceStore(db_path=cfg.traces.db_path)
-    except Exception:
-        pass  # traces are optional; don't block server startup
 
-    # Wire up external analytics if enabled (PostHog) — never block startup.
-    # Note: we do NOT fire app_opened here. The frontend owns that event
-    # because "server started" (this code path) is not the same as "user
-    # opened the app" — the server can run headless via cron, daemons,
-    # or test suites.
-    app.state.analytics_client = None
-    app.state.analytics_bridge = None
-    try:
-        from ultron.core.config import load_config
+# ---------------------------------------------------------------------------
+# Chat proxy (OpenAI-compatible)
+# ---------------------------------------------------------------------------
 
-        _cfg = config if config is not None else load_config()
-        configure_analytics(app, _cfg)
-    except Exception as _exc:
-        logger.debug("Analytics init skipped: %s", _exc)
 
-    @app.on_event("shutdown")
-    async def _shutdown_analytics() -> None:
-        stop_analytics(app)
-
-    # Stop the background memory service cleanly when the server shuts down.
-    if memory_service is not None:
-
-        @app.on_event("shutdown")
-        async def _shutdown_memory_service() -> None:
-            svc = getattr(app.state, "memory_service", None)
-            if svc is not None:
-                try:
-                    svc.stop()
-                except Exception:
-                    pass
-
-    app.include_router(router)
-    app.include_router(dashboard_router)
-    app.include_router(comparison_router)
-    app.include_router(create_connectors_router())
-    app.include_router(create_digest_router())
-    app.include_router(upload_router)
-    app.include_router(research_router)
-    app.include_router(analytics_router)
-    from ultron import ultron_voice
-    from ultron.server import app_tracker, assistant_tools
-    from ultron.server.ultron_brain import ultron_router
-
-    app.include_router(ultron_router)
-    ultron_voice.warm()  # first spoken reply otherwise waits on scipy's import
-    app_tracker.start()  # Windows app-usage sampler (app names only, local DB)
-    assistant_tools.start()  # reminders + daily morning brief
-    include_all_routes(app)
-
-    # Restore SendBlue channel bindings from database on startup
-    _restore_sendblue_bindings(app)
-
-    # Add security headers middleware
-    try:
-        from ultron.server.middleware import create_security_middleware
-
-        middleware_cls = create_security_middleware()
-        if middleware_cls is not None:
-            app.add_middleware(middleware_cls)
-    except Exception as exc:
-        logger.debug("Security middleware init skipped: %s", exc)
-
-    # Per-request user time zone for prompts (X-OpenJarvis-Timezone)
-    from ultron.server.timezone_middleware import TimezoneMiddleware
-
-    app.add_middleware(TimezoneMiddleware)
-
-    # API key authentication middleware
-    if api_key:
-        try:
-            from ultron.server.auth_middleware import AuthMiddleware
-
-            app.add_middleware(AuthMiddleware, api_key=api_key)
-        except Exception as exc:
-            logger.debug("Auth middleware init skipped: %s", exc)
-
-    # Requests from off this PC (the paired phone via Tailscale) need the
-    # phone key. Inside CORS, so preflights are answered before this runs.
-    from ultron import phone_link
-
-    app.add_middleware(phone_link.guard_middleware)
-
-    # Register CORS last so it is the outermost middleware. In addition to
-    # handling preflights, this ensures browser clients can read 401 responses
-    # produced directly by AuthMiddleware instead of seeing an opaque CORS
-    # network error.
-    app.add_middleware(
-        CORSMiddleware,
-        allow_origins=_origins,
-        allow_credentials=True,
-        allow_methods=["*"],
-        allow_headers=["*"],
+@app.post("/v1/chat/completions")
+async def chat_completions(request: Request) -> JSONResponse:
+    _check_localhost(request)
+    body = await request.json()
+    messages = body.get("messages") or []
+    model = body.get("model") or "qwen3.5:2b"
+    text, _ = ultron_brain.reply("chat", messages, model=model)
+    return JSONResponse(
+        {
+            "id": f"chatcmpl-{int(time.time() * 1000)}",
+            "object": "chat.completion",
+            "created": int(time.time()),
+            "model": model,
+            "choices": [
+                {
+                    "index": 0,
+                    "message": {"role": "assistant", "content": text},
+                    "finish_reason": "stop",
+                }
+            ],
+        }
     )
 
-    # Mount webhook routes (always — SendBlue may be configured dynamically)
-    if webhook_config:
-        try:
-            from ultron.server.webhook_routes import (
-                create_webhook_router,
-            )
 
-            webhook_router = create_webhook_router(
-                bridge=channel_bridge,
-                twilio_auth_token=webhook_config.get("twilio_auth_token", ""),
-                bluebubbles_password=webhook_config.get("bluebubbles_password", ""),
-                whatsapp_verify_token=webhook_config.get("whatsapp_verify_token", ""),
-                whatsapp_app_secret=webhook_config.get("whatsapp_app_secret", ""),
-            )
-            app.include_router(webhook_router)
-        except Exception as exc:
-            logger.debug("Webhook routes init skipped: %s", exc)
-
-    # Serve static frontend assets if the static/ directory exists
-    static_dir = pathlib.Path(__file__).parent / "static"
-    if static_dir.is_dir():
-        assets_dir = static_dir / "assets"
-        if assets_dir.is_dir():
-            app.mount(
-                "/assets",
-                _NoCacheStaticFiles(directory=assets_dir),
-                name="static-assets",
-            )
-
-        @app.get("/{full_path:path}")
-        async def spa_catch_all(full_path: str):
-            """Serve static files directly, fall back to index.html for SPA routes."""
-            if full_path:
-                candidate = (static_dir / full_path).resolve()
-                # Path traversal prevention
-                resolved_root = static_dir.resolve()
-                if candidate.is_relative_to(resolved_root) and candidate.is_file():
-                    return FileResponse(candidate, headers=_NO_CACHE_HEADERS)
-            return FileResponse(
-                static_dir / "index.html",
-                headers=_NO_CACHE_HEADERS,
-            )
-
-    return app
+# ---------------------------------------------------------------------------
+# Ultron HUD & PC Control routes
+# ---------------------------------------------------------------------------
 
 
-__all__ = ["create_app"]
+@app.get("/v1/ultron/events")
+def ultron_events(client: str = "hud", listening: int = 0) -> dict[str, Any]:
+    global _LAST_HUD_PING
+    if client == "hud":
+        _LAST_HUD_PING = time.time()
+    pilot_on, pilot_status = pc_control.get_pilot()
+    return {
+        "look": _LOOK,
+        "pilot_on": pilot_on,
+        "pilot_status": pilot_status,
+        "stop_at": pc_control.get_stop_at(),
+        "voice_setup_at": 0,
+        "vision_at": _VISION_AT,
+        "vision_on": _VISION_ON,
+        "events": [],
+    }
+
+
+@app.get("/v1/ultron/presence")
+def ultron_presence() -> dict[str, Any]:
+    return {"state": "idle", "look": _LOOK, "sentinel": _SENTINEL_ON}
+
+
+@app.get("/v1/ultron/actions")
+def ultron_actions(limit: int = 150) -> dict[str, Any]:
+    return {"actions": pc_control.get_actions(limit)}
+
+
+@app.post("/v1/ultron/pilot")
+def ultron_pilot(request: Request, on: bool = False) -> dict[str, Any]:
+    _check_localhost(request)
+    res = pc_control.set_pilot(on)
+    say = (
+        "Modo piloto ativado. Pode me dizer o que abrir ou fazer no PC."
+        if res["on"]
+        else "Modo piloto desativado."
+    )
+    pc_control.record_action("hud", "pilot", str(on), say)
+    return {**res, "say": say}
+
+
+@app.post("/v1/ultron/stop")
+def ultron_stop(request: Request) -> dict[str, Any]:
+    _check_localhost(request)
+    stop_at = pc_control.trigger_stop()
+    pc_control.record_action("hud", "stop", "", "Execução interrompida.")
+    return {"ok": True, "stop_at": stop_at}
+
+
+@app.post("/v1/ultron/vision")
+def ultron_vision(request: Request, on: bool = False, mini: bool = False) -> dict[str, Any]:
+    global _VISION_ON, _VISION_MINI, _VISION_AT
+    _check_localhost(request)
+    _VISION_ON = bool(on)
+    _VISION_MINI = bool(mini)
+    _VISION_AT = time.time()
+    return {"on": _VISION_ON, "mini": _VISION_MINI}
+
+
+@app.post("/v1/ultron/sentinel")
+def ultron_sentinel(request: Request, on: bool = False) -> dict[str, Any]:
+    global _SENTINEL_ON, _LOOK
+    _check_localhost(request)
+    _SENTINEL_ON = bool(on)
+    _LOOK = "humanoid" if _SENTINEL_ON else "orb"
+    return {"on": _SENTINEL_ON, "look": _LOOK}
+
+
+@app.get("/v1/ultron/voice")
+def ultron_voice_get() -> dict[str, Any]:
+    return {"enrolled": False}
+
+
+@app.post("/v1/ultron/voice/check")
+def ultron_voice_check() -> dict[str, Any]:
+    return {"owner": True, "score": None}
+
+
+class ReplyStreamRequest(BaseModel):
+    conversation_id: str = "voice"
+    messages: list[dict[str, Any]] = Field(default_factory=list)
+    events: bool = False
+    model: str = "qwen3.5:2b"
+
+
+@app.post("/v1/ultron/reply/stream")
+def ultron_reply_stream(request: Request, body: ReplyStreamRequest) -> StreamingResponse:
+    _check_localhost(request)
+    return StreamingResponse(
+        ultron_brain.reply_stream(
+            body.conversation_id,
+            body.messages,
+            events=body.events,
+            model=body.model,
+        ),
+        media_type="text/plain; charset=utf-8",
+    )
+
+
+class OpenAppRequest(BaseModel):
+    name: str
+
+
+class OpenWebsiteRequest(BaseModel):
+    url: str
+
+
+class PcActionRequest(BaseModel):
+    action: str
+    x: int | None = None
+    y: int | None = None
+    button: str = "left"
+    double: bool = False
+    text: str = ""
+    keys: list[str] = Field(default_factory=list)
+    amount: int = 0
+    include_image: bool = False
+
+
+@app.post("/v1/pc/open-app")
+def pc_open_app(request: Request, body: OpenAppRequest) -> dict[str, Any]:
+    _check_localhost(request)
+    return pc_control.open_app(body.name, channel="api")
+
+
+@app.post("/v1/pc/open-website")
+def pc_open_website(request: Request, body: OpenWebsiteRequest) -> dict[str, Any]:
+    _check_localhost(request)
+    return pc_control.open_website(body.url, channel="api")
+
+
+@app.post("/v1/pc/action")
+def pc_action(request: Request, body: PcActionRequest) -> dict[str, Any]:
+    _check_localhost(request)
+    pc_control.clear_stop()
+    act = body.action.strip().lower()
+    if act == "move":
+        if body.x is None or body.y is None:
+            raise HTTPException(status_code=400, detail="x e y são obrigatórios para mover o mouse.")
+        return pc_control.mouse_move(body.x, body.y, channel="api")
+    if act == "click":
+        return pc_control.mouse_click(
+            body.x, body.y, button=body.button, double=body.double, channel="api"
+        )
+    if act == "type":
+        return pc_control.type_text(body.text, channel="api")
+    if act == "hotkey":
+        return pc_control.hotkey(body.keys, channel="api")
+    if act == "scroll":
+        return pc_control.scroll(body.amount, channel="api")
+    if act == "screenshot":
+        return pc_control.take_screenshot(channel="api", include_image=body.include_image)
+    raise HTTPException(status_code=400, detail=f"Ação desconhecida: {body.action}")
+
+
+# ---------------------------------------------------------------------------
+# Static frontend (built SPA)
+# ---------------------------------------------------------------------------
+
+if _STATIC_DIR.exists():
+    assets_dir = _STATIC_DIR / "assets"
+    if assets_dir.exists():
+        app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="assets")
+
+    @app.get("/{full_path:path}")
+    def serve_spa(full_path: str) -> Any:
+        if full_path.startswith(("v1/", "api/")):
+            raise HTTPException(status_code=404, detail="Not found")
+        candidate = (_STATIC_DIR / full_path).resolve()
+        if str(candidate).startswith(str(_STATIC_DIR.resolve())) and candidate.is_file():
+            return FileResponse(str(candidate))
+        index = _STATIC_DIR / "index.html"
+        if index.is_file():
+            return FileResponse(str(index))
+        raise HTTPException(status_code=404, detail="Frontend não compilado.")

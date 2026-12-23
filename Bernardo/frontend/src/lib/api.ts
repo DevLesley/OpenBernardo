@@ -261,20 +261,25 @@ export async function preloadModel(modelName: string, owner?: string): Promise<v
   if (owner === 'litellm' || _CLOUD_PREFIXES.some(p => modelName.startsWith(p))) {
     return;
   }
-  // Trigger Ollama to load the model into memory (empty prompt, no generation).
-  const ollamaUrl = 'http://127.0.0.1:11434';
-  try {
-    const res = await fetch(`${ollamaUrl}/api/generate`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ model: modelName, prompt: '', keep_alive: '5m' }),
-      signal: AbortSignal.timeout(120_000),
-    });
-    if (!res.ok) throw new Error(`Preload failed: ${res.status}`);
-  } catch (e: any) {
-    if (e.name === 'TimeoutError') throw new Error('Model load timed out (120s)');
-    throw e;
+  // Tenta primeiro o Ollama isolado do Bernardo (11435) e depois o global (11434).
+  const ollamaUrls = ['http://127.0.0.1:11435', 'http://127.0.0.1:11434'];
+  let lastErr: unknown = null;
+  for (const ollamaUrl of ollamaUrls) {
+    try {
+      const res = await fetch(`${ollamaUrl}/api/generate`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ model: modelName, prompt: '', keep_alive: '5m' }),
+        signal: AbortSignal.timeout(120_000),
+      });
+      if (res.ok) return;
+      lastErr = new Error(`Falha ao carregar o modelo: ${res.status}`);
+    } catch (e: any) {
+      if (e.name === 'TimeoutError') throw new Error('Tempo esgotado ao carregar o modelo (120s)');
+      lastErr = e;
+    }
   }
+  throw lastErr ?? new Error('Não foi possível conectar ao Ollama local (portas 11435/11434).');
 }
 
 export async function fetchSavings(): Promise<SavingsData> {

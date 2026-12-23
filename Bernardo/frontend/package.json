@@ -4,16 +4,15 @@
   "version": "1.0.1",
   "author": "Nitish",
   "type": "module",
-  "packageManager": "npm@11.19.0",
   "engines": {
-    "node": ">=22.22",
-    "npm": ">=11.19.0 <12"
+    "node": ">=22.22"
   },
   "scripts": {
-    "dev": "vite",
+    "dev": "vite --host 0.0.0.0 --port 3000",
     "build": "tsc -b && vite build",
     "build:tauri": "tsc -b && vite build --outDir dist",
-    "preview": "vite preview",
+    "preview": "vite preview --host 0.0.0.0 --port 3000",
+    "lint": "tsc --noEmit",
     "tauri": "tauri",
     "test": "vitest run"
   },

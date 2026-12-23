@@ -1,521 +1,586 @@
-"""Ultron PC control (Windows): open/close apps, system status, temp cleanup,
-startup apps.
+"""Safe local PC control for Bernardo (Windows-native via ctypes + PIL).
 
-Safety model (OWASP LLM06 "excessive agency"): read-only and low-risk actions
-run directly. Anything that closes, deletes or changes settings is only
-*prepared* here and returned as {"confirm": ...}; the brain holds it and runs
-``execute()`` only after the user's next message is a clear yes. Websites the
-user didn't name themselves also need a yes, so injected text can't use the
-browser to leak data to an attacker's URL.
+Provides opening apps and websites, mouse/keyboard actions, screenshots, and
+an in-memory audit log for the HUD activity drawer. No ``shell=True`` calls
+are ever used.
 """
 
 from __future__ import annotations
 
+import base64
+import ctypes
+import io
 import os
-import re
+import platform
 import shutil
-import sys
+import subprocess
+import threading
 import time
+import urllib.parse
 import webbrowser
+from collections import deque
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote_plus, urlparse
 
-import psutil
+_IS_WINDOWS = platform.system() == "Windows"
+_LOCK = threading.RLock()
+_ACTIONS: deque[dict[str, Any]] = deque(maxlen=500)
+_PILOT_ON = False
+_PILOT_STATUS = "ready"
+_STOP_EVENT = threading.Event()
+_STOP_AT = 0.0
 
-from ultron.core.utils import open_path
+# Known desktop apps mapped to safe executable names / Windows shell targets.
+_APP_ALIASES: dict[str, tuple[str, ...]] = {
+    "bloco de notas": ("notepad.exe", "notepad"),
+    "notepad": ("notepad.exe", "notepad"),
+    "calculadora": ("calc.exe", "calc", "gnome-calculator"),
+    "calc": ("calc.exe", "calc", "gnome-calculator"),
+    "calculator": ("calc.exe", "calc", "gnome-calculator"),
+    "explorador": ("explorer.exe", "explorer", "xdg-open"),
+    "explorador de arquivos": ("explorer.exe", "explorer"),
+    "arquivos": ("explorer.exe", "nautilus"),
+    "explorer": ("explorer.exe", "explorer"),
+    "chrome": ("chrome.exe", "google-chrome", "chromium"),
+    "google chrome": ("chrome.exe", "google-chrome", "chromium"),
+    "edge": ("msedge.exe", "microsoft-edge"),
+    "microsoft edge": ("msedge.exe", "microsoft-edge"),
+    "firefox": ("firefox.exe", "firefox"),
+    "vscode": ("code.cmd", "code.exe", "code"),
+    "vs code": ("code.cmd", "code.exe", "code"),
+    "code": ("code.cmd", "code.exe", "code"),
+    "paint": ("mspaint.exe", "mspaint"),
+    "cmd": ("cmd.exe",),
+    "terminal": ("wt.exe", "powershell.exe", "cmd.exe", "x-terminal-emulator"),
+    "powershell": ("powershell.exe", "pwsh.exe", "pwsh"),
+    "configuracoes": ("ms-settings:",),
+    "configurações": ("ms-settings:",),
+    "settings": ("ms-settings:",),
+    "gerenciador de tarefas": ("taskmgr.exe",),
+    "task manager": ("taskmgr.exe",),
+    "discord": ("discord.exe", "discord"),
+    "spotify": ("spotify.exe", "spotify"),
+}
 
-_MAC = sys.platform == "darwin"
+_COMMON_SITES: dict[str, str] = {
+    "youtube": "https://www.youtube.com",
+    "google": "https://www.google.com",
+    "gmail": "https://mail.google.com",
+    "github": "https://github.com",
+    "whatsapp": "https://web.whatsapp.com",
+    "chatgpt": "https://chatgpt.com",
+}
 
-# site -> when open_website last opened it. ponytail: time only; a tab closed
-# within 3 minutes is "still open" until then.
-_OPENED: dict[str, float] = {}
+_VK_CODES: dict[str, int] = {
+    "enter": 0x0D,
+    "return": 0x0D,
+    "esc": 0x1B,
+    "escape": 0x1B,
+    "tab": 0x09,
+    "space": 0x20,
+    "espaco": 0x20,
+    "backspace": 0x08,
+    "delete": 0x2E,
+    "del": 0x2E,
+    "up": 0x26,
+    "down": 0x28,
+    "left": 0x25,
+    "right": 0x27,
+    "home": 0x24,
+    "end": 0x23,
+    "pageup": 0x21,
+    "pagedown": 0x22,
+    "ctrl": 0x11,
+    "control": 0x11,
+    "alt": 0x12,
+    "shift": 0x10,
+    "win": 0x5B,
+    "super": 0x5B,
+    "f1": 0x70,
+    "f2": 0x71,
+    "f3": 0x72,
+    "f4": 0x73,
+    "f5": 0x74,
+    "f6": 0x75,
+    "f7": 0x76,
+    "f8": 0x77,
+    "f9": 0x78,
+    "f10": 0x79,
+    "f11": 0x7A,
+    "f12": 0x7B,
+}
+
+# Win32 SendInput constants
+_INPUT_KEYBOARD = 1
+_KEYEVENTF_KEYUP = 0x0002
+_KEYEVENTF_UNICODE = 0x0004
+_MOUSEEVENTF_LEFTDOWN = 0x0002
+_MOUSEEVENTF_LEFTUP = 0x0004
+_MOUSEEVENTF_RIGHTDOWN = 0x0008
+_MOUSEEVENTF_RIGHTUP = 0x0010
+_MOUSEEVENTF_MIDDLEDOWN = 0x0020
+_MOUSEEVENTF_MIDDLEUP = 0x0040
+_MOUSEEVENTF_WHEEL = 0x0800
 
 
-def _running(app: str) -> int | None:
-    try:
-        from ultron.server.desktop_control import app_window
-    except Exception:  # not on Windows
+def record_action(channel: str, tool: str, args: str, result: str) -> dict[str, Any]:
+    entry = {
+        "ts": time.time(),
+        "channel": channel,
+        "tool": tool,
+        "args": args[:400],
+        "result": result[:400],
+    }
+    with _LOCK:
+        _ACTIONS.append(entry)
+    return entry
+
+
+def get_actions(limit: int = 150) -> list[dict[str, Any]]:
+    cap = max(1, min(int(limit), 500))
+    with _LOCK:
+        items = list(_ACTIONS)
+    items.reverse()
+    return items[:cap]
+
+
+def set_pilot(on: bool, status: str = "ready") -> dict[str, Any]:
+    global _PILOT_ON, _PILOT_STATUS
+    with _LOCK:
+        _PILOT_ON = bool(on)
+        _PILOT_STATUS = status if _PILOT_ON else ""
+        if _PILOT_ON:
+            _STOP_EVENT.clear()
+        return {"on": _PILOT_ON, "status": _PILOT_STATUS}
+
+
+def get_pilot() -> tuple[bool, str]:
+    with _LOCK:
+        return _PILOT_ON, _PILOT_STATUS
+
+
+def trigger_stop() -> float:
+    global _STOP_AT, _PILOT_ON, _PILOT_STATUS
+    with _LOCK:
+        _STOP_EVENT.set()
+        _PILOT_ON = False
+        _PILOT_STATUS = ""
+        _STOP_AT = time.time()
+        return _STOP_AT
+
+
+def get_stop_at() -> float:
+    with _LOCK:
+        return _STOP_AT
+
+
+def is_stopped() -> bool:
+    return _STOP_EVENT.is_set()
+
+
+def clear_stop() -> None:
+    _STOP_EVENT.clear()
+
+
+def _windows_start_menu_match(app_name: str) -> Path | None:
+    if not _IS_WINDOWS:
         return None
-    return app_window(app)
-
-
-def _switch_to_tab(site: str) -> bool:
-    try:
-        from ultron.server.desktop_control import switch_to_tab
-    except Exception:  # not on Windows
-        return False
-    return switch_to_tab(site)
-
-
-def _showing(site: str) -> bool:
-    """A window of the user's (not Ultron's) already shows this site, e.g. "GitHub - Edge"."""
-    try:
-        from ultron.server.desktop_control import _HWNDS, _find_hwnd
-    except Exception:  # not on Windows
-        return False
-    name = site.split(".")[0]
-    _HWNDS.pop(name, None)  # the tab may have changed since: look again
-    return len(name) > 2 and _find_hwnd(name, name) is not None
-
-
-TOOLS = [
-    {
-        "type": "function",
-        "function": {
-            "name": "open_app",
-            "description": "Open/launch an app on the user's PC by name (e.g. Chrome, Edge, Notepad, VS Code, Spotify, Calculator, File Explorer, Settings).",
-            "parameters": {
-                "type": "object",
-                "properties": {"name": {"type": "string"}},
-                "required": ["name"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "open_website",
-            "description": (
-                "Open a website in the USER'S OWN everyday browser (Edge/Chrome, where they are signed in), or search "
-                "Google when given plain words. To read or click on that page afterwards, use desktop_elements and "
-                "desktop_click with app 'Edge' (or 'Chrome'). Never call this again for a site already open."
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {"url_or_search": {"type": "string"}},
-                "required": ["url_or_search"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "system_status",
-            "description": "Current CPU, RAM and disk usage plus the apps using the most memory/CPU.",
-            "parameters": {"type": "object", "properties": {}},
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "close_app",
-            "description": "Close a running app by name (asks the user to confirm first; unsaved work may be lost).",
-            "parameters": {
-                "type": "object",
-                "properties": {"name": {"type": "string"}},
-                "required": ["name"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "clean_temp_files",
-            "description": "Free disk space by deleting temporary files older than a day (shows the size and asks the user to confirm first).",
-            "parameters": {"type": "object", "properties": {}},
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "startup_apps",
-            "description": "List apps that start automatically with Windows and whether each is enabled.",
-            "parameters": {"type": "object", "properties": {}},
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "set_startup_app",
-            "description": "Enable or disable an app starting with Windows (asks the user to confirm first).",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "name": {"type": "string"},
-                    "enabled": {"type": "boolean"},
-                },
-                "required": ["name", "enabled"],
-            },
-        },
-    },
-]
-NAMES = {t["function"]["name"] for t in TOOLS}
-
-# Never offered for closing: killing these breaks Windows or Ultron itself.
-_PROTECTED = {
-    "system",
-    "registry",
-    "smss",
-    "csrss",
-    "wininit",
-    "winlogon",
-    "services",
-    "lsass",
-    "svchost",
-    "dwm",
-    "explorer",
-    "fontdrvhost",
-    "sihost",
-    "ctfmon",
-    "conhost",
-    "audiodg",
-    "memory compression",
-    "python",
-    "pythonw",
-    "node",
-    "uv",
-    "ollama",
-    "ollama app",
-    "llama-server",
-    "ultron",
-    "msmpeng",
-}
-
-_ALIASES = {
-    "chrome": "chrome",
-    "google chrome": "chrome",
-    "edge": "msedge",
-    "microsoft edge": "msedge",
-    "notepad": "notepad",
-    "calculator": "calc",
-    "calc": "calc",
-    "paint": "mspaint",
-    "file explorer": "explorer",
-    "explorer": "explorer",
-    "files": "explorer",
-    "settings": "ms-settings:",
-    "task manager": "taskmgr",
-    "terminal": "wt",
-    "cmd": "cmd",
-    "command prompt": "cmd",
-    "powershell": "powershell",
-    "vs code": "code",
-    "vscode": "code",
-    "visual studio code": "code",
-    "control panel": "control",
-}
-
-
-# -- helpers -------------------------------------------------------------------
-
-
-def _app_dirs() -> list[Path]:
-    """Where macOS keeps apps: the Start Menu's equivalent."""
-    return [
-        Path("/Applications"),
-        Path("/System/Applications"),
-        Path("/Applications/Utilities"),
-        Path.home() / "Applications",
-    ]
-
-
-def _start_menu_shortcuts() -> dict[str, Path]:
-    """App name -> what opens it: Start Menu shortcuts on Windows, installed apps on macOS."""
-    if _MAC:
-        # One level only: an .app bundle nests its own helper apps.
-        found: dict[str, Path] = {}
-        for root in _app_dirs():
-            for app in root.glob("*.app"):
-                found.setdefault(app.stem.lower(), app)
-        return found
+    needle = app_name.strip().lower()
+    if not needle:
+        return None
     roots = [
-        Path(os.environ.get("ProgramData", r"C:\ProgramData"))
-        / r"Microsoft\Windows\Start Menu\Programs",
-        Path(os.environ.get("APPDATA", "")) / r"Microsoft\Windows\Start Menu\Programs",
+        Path(os.environ.get("PROGRAMDATA", r"C:\ProgramData"))
+        / "Microsoft"
+        / "Windows"
+        / "Start Menu"
+        / "Programs",
+        Path(os.environ.get("APPDATA", ""))
+        / "Microsoft"
+        / "Windows"
+        / "Start Menu"
+        / "Programs",
     ]
-    found: dict[str, Path] = {}
+    best: Path | None = None
     for root in roots:
-        if root.exists():
-            for lnk in root.rglob("*.lnk"):
-                found.setdefault(lnk.stem.lower(), lnk)
-    return found
-
-
-def _match_processes(name: str) -> list[psutil.Process]:
-    """Running user apps whose exe or friendly name matches *name*."""
-    from ultron.server.app_tracker import _NAMES
-
-    want = name.lower().strip().removesuffix(".exe")
-    exe_targets = {k for k, v in _NAMES.items() if want in v.lower() or want == k}
-    exe_targets.add(_ALIASES.get(want, want))
-    procs = []
-    for p in psutil.process_iter(["name", "username"]):
-        exe = (p.info["name"] or "").lower().removesuffix(".exe")
-        if exe in _PROTECTED or not p.info.get("username"):
+        if not root.exists():
             continue
-        if exe in exe_targets or (len(want) >= 4 and want in exe):
-            procs.append(p)
-    return procs
+        for lnk in root.rglob("*.lnk"):
+            stem = lnk.stem.lower()
+            if stem == needle:
+                return lnk
+            if needle in stem and best is None:
+                best = lnk
+    return best
 
 
-def _dir_size(path: Path, older_than: float) -> tuple[int, int]:
-    size = count = 0
-    for root, _dirs, files in os.walk(path):
-        for f in files:
-            try:
-                st = os.stat(os.path.join(root, f))
-                if st.st_mtime < older_than:
-                    size += st.st_size
-                    count += 1
-            except OSError:
-                pass
-    return size, count
+def _windows_common_exe(candidate: str) -> str | None:
+    if not _IS_WINDOWS:
+        return None
+    found = shutil.which(candidate)
+    if found:
+        return found
+    base_dirs = [
+        os.environ.get("ProgramFiles", ""),
+        os.environ.get("ProgramFiles(x86)", ""),
+        os.environ.get("LOCALAPPDATA", ""),
+    ]
+    known_subpaths = {
+        "chrome.exe": [
+            r"Google\Chrome\Application\chrome.exe",
+        ],
+        "msedge.exe": [
+            r"Microsoft\Edge\Application\msedge.exe",
+        ],
+        "firefox.exe": [
+            r"Mozilla Firefox\firefox.exe",
+        ],
+        "code.exe": [
+            r"Programs\Microsoft VS Code\Code.exe",
+        ],
+        "spotify.exe": [
+            r"Microsoft\WindowsApps\Spotify.exe",
+        ],
+        "discord.exe": [
+            r"Discord\Update.exe",
+        ],
+    }
+    for sub in known_subpaths.get(candidate.lower(), []):
+        for root in base_dirs:
+            if not root:
+                continue
+            p = Path(root) / sub
+            if p.is_file():
+                return str(p)
+    return None
 
 
-def _temp_dirs() -> list[Path]:
-    dirs = [Path(os.environ.get("TEMP", "")), Path(r"C:\Windows\Temp")]
-    return [d for d in dict.fromkeys(dirs) if str(d) and d.exists()]
-
-
-_RUN_KEYS = [
-    ("HKCU", r"Software\Microsoft\Windows\CurrentVersion\Run"),
-    ("HKLM", r"Software\Microsoft\Windows\CurrentVersion\Run"),
-]
-_APPROVED = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"
-
-
-def _startup_entries() -> list[dict[str, Any]]:
-    import winreg
-
-    out = []
-    for hive_name, key in _RUN_KEYS:
-        hive = (
-            winreg.HKEY_CURRENT_USER
-            if hive_name == "HKCU"
-            else winreg.HKEY_LOCAL_MACHINE
+def _safe_popen(args: list[str]) -> None:
+    kwargs: dict[str, Any] = {
+        "shell": False,
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+    }
+    if _IS_WINDOWS:
+        kwargs["creationflags"] = getattr(subprocess, "DETACHED_PROCESS", 0x00000008) | getattr(
+            subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200
         )
-        try:
-            with winreg.OpenKey(hive, key) as k:
-                i = 0
-                while True:
-                    try:
-                        name, _cmd, _ = winreg.EnumValue(k, i)
-                    except OSError:
-                        break
-                    i += 1
-                    enabled = True
-                    try:  # Task Manager's on/off flag: first byte 0x03 = disabled
-                        with winreg.OpenKey(hive, _APPROVED) as a:
-                            enabled = winreg.QueryValueEx(a, name)[0][0] != 3
-                    except OSError:
-                        pass
-                    out.append({"name": name, "enabled": enabled, "scope": hive_name})
-        except OSError:
-            pass
-    return out
+    else:
+        kwargs["start_new_session"] = True
+    subprocess.Popen(args, **kwargs)
 
 
-# -- tools (called by the brain) ------------------------------------------------
+def open_app(name: str, channel: str = "pc") -> dict[str, Any]:
+    """Open a desktop application safely without shell=True."""
+    raw = (name or "").strip()
+    if not raw:
+        return {"ok": False, "error": "Nome do aplicativo vazio."}
+    if any(ch in raw for ch in ("\r", "\n", "\x00")):
+        return {"ok": False, "error": "Nome do aplicativo inválido."}
+
+    key = raw.lower()
+    candidates = _APP_ALIASES.get(key, (raw,))
+
+    try:
+        for cand in candidates:
+            if _IS_WINDOWS and cand == "ms-settings:":
+                os.startfile(cand)  # type: ignore[attr-defined]
+                msg = f"Abri {raw}."
+                record_action(channel, "open_app", raw, msg)
+                return {"ok": True, "message": msg, "target": cand}
+
+            if _IS_WINDOWS:
+                resolved = _windows_common_exe(cand)
+                if resolved:
+                    _safe_popen([resolved])
+                    msg = f"Abri {raw}."
+                    record_action(channel, "open_app", raw, msg)
+                    return {"ok": True, "message": msg, "target": resolved}
+                # Try Start Menu shortcut resolution
+                shortcut = _windows_start_menu_match(raw)
+                if shortcut:
+                    os.startfile(str(shortcut))  # type: ignore[attr-defined]
+                    msg = f"Abri {shortcut.stem}."
+                    record_action(channel, "open_app", raw, msg)
+                    return {"ok": True, "message": msg, "target": str(shortcut)}
+            else:
+                resolved = shutil.which(cand)
+                if resolved:
+                    _safe_popen([resolved])
+                    msg = f"Abri {raw}."
+                    record_action(channel, "open_app", raw, msg)
+                    return {"ok": True, "message": msg, "target": resolved}
+
+        # Fallback: Windows-only built-in app lookup via Start Menu one last time
+        if _IS_WINDOWS:
+            shortcut = _windows_start_menu_match(raw)
+            if shortcut:
+                os.startfile(str(shortcut))  # type: ignore[attr-defined]
+                msg = f"Abri {shortcut.stem}."
+                record_action(channel, "open_app", raw, msg)
+                return {"ok": True, "message": msg, "target": str(shortcut)}
+
+        msg = f"Aplicativo não encontrado: {raw}"
+        record_action(channel, "open_app", raw, msg)
+        return {"ok": False, "error": msg}
+    except OSError as exc:
+        msg = f"Falha ao abrir {raw}: {exc}"
+        record_action(channel, "open_app", raw, msg)
+        return {"ok": False, "error": msg}
 
 
-def run(name: str, args: dict[str, Any], said: str) -> Any:
-    """Run a tool. Returns a result, or {"confirm": text, "action": ..., "args": ...}."""
-    if name == "open_app":
-        target = str(args.get("name", "")).strip()
-        # "the Edge browser", "Calculator app" -> "edge", "calculator"
-        key = re.sub(
-            r"^(the|my)\s+|\s+(browser|app|application|program)$", "", target.lower()
-        ).strip()
-        # Already open? Bring it forward rather than start one more copy each time.
-        if not re.search(r"\bnew\b|\banother\b", said, re.I) and (
-            hwnd := _running(key)
-        ):
-            from ultron.server.desktop_control import focus
+def open_website(url_or_name: str, channel: str = "pc") -> dict[str, Any]:
+    """Open an http/https URL safely in the default browser."""
+    raw = (url_or_name or "").strip()
+    if not raw:
+        return {"ok": False, "error": "URL vazia."}
+    low = raw.lower()
+    if low in _COMMON_SITES:
+        url = _COMMON_SITES[low]
+    elif "://" not in raw:
+        url = f"https://{raw}"
+    else:
+        url = raw
 
-            focus(hwnd)
-            return f"{target} was already open; I brought it to the front."
-        if key in _ALIASES and not _MAC:  # the list holds Windows targets
-            open_path(_ALIASES[key])  # a fixed allow-list target
-            return f"Opened {target}."
-        lnks = _start_menu_shortcuts()
-        hit = lnks.get(key)
-        if hit is None:
-            partial = [p for n, p in lnks.items() if key in n]
-            if _MAC:  # whole words first, then the shortest name: "codex" -> Codex, not CodexBar
-                partial.sort(
-                    key=lambda p: (
-                        not re.search(rf"\b{re.escape(key)}\b", p.stem.lower()),
-                        len(p.stem),
-                    )
-                )
-            hit = partial[0] if partial else None
-        if hit:
-            open_path(str(hit))  # noqa: S606 -- a Start Menu shortcut / installed app
-            return f"Opened {hit.stem}."
-        return f"I couldn't find an app called {target} on this PC."
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        msg = f"URL bloqueada por segurança (use http/https): {raw}"
+        record_action(channel, "open_website", raw, msg)
+        return {"ok": False, "error": msg}
 
-    if name == "open_website":
-        raw = str(args.get("url_or_search", "")).strip()[:300]
-        if not raw:
-            return "Nothing to open."
-        looks_url = "." in raw.split()[0] and " " not in raw
-        if not looks_url:
-            webbrowser.open(f"https://www.google.com/search?q={quote_plus(raw)}")
-            return f"Searching Google for {raw}."
-        url = raw if raw.startswith(("http://", "https://")) else f"https://{raw}"
-        host = (urlparse(url).hostname or "").lower()
-        if urlparse(url).scheme not in ("http", "https") or not host:
-            return "That isn't a web address I can open."
-        base = host.removeprefix("www.")
-        # The site in a tab already (any browser window): switch to it, no new tab.
-        # Only for the bare site: "github.com/x/y" may be another page of it.
-        if urlparse(url).path in ("", "/") and _switch_to_tab(base):
-            return f"{host} was already open; I switched to its tab."
-        if time.monotonic() - _OPENED.get(base, -1e9) < 180 or _showing(
-            base
-        ):  # no duplicate tabs
-            return (
-                f"{host} is already open in the user's browser. Use desktop_elements and "
-                "desktop_click with app 'Edge' to read or click on it."
+    try:
+        if _IS_WINDOWS:
+            os.startfile(url)  # type: ignore[attr-defined]
+        else:
+            webbrowser.open(url, new=2)
+        msg = f"Abri {url}."
+        record_action(channel, "open_website", url, msg)
+        return {"ok": True, "message": msg, "url": url}
+    except OSError as exc:
+        msg = f"Falha ao abrir site {url}: {exc}"
+        record_action(channel, "open_website", url, msg)
+        return {"ok": False, "error": msg}
+
+
+def _check_not_stopped() -> None:
+    if is_stopped():
+        raise RuntimeError("Ação interrompida pelo usuário (PARAR).")
+
+
+def _win32_send_unicode_char(ch: str) -> None:
+    user32 = ctypes.windll.user32
+
+    class KEYBDINPUT(ctypes.Structure):
+        _fields_ = [
+            ("wVk", ctypes.c_ushort),
+            ("wScan", ctypes.c_ushort),
+            ("dwFlags", ctypes.c_ulong),
+            ("time", ctypes.c_ulong),
+            ("dwExtraInfo", ctypes.POINTER(ctypes.c_ulong)),
+        ]
+
+    class INPUT_UNION(ctypes.Union):
+        _fields_ = [("ki", KEYBDINPUT)]
+
+    class INPUT(ctypes.Structure):
+        _fields_ = [("type", ctypes.c_ulong), ("union", INPUT_UNION)]
+
+    code = ord(ch)
+    down = INPUT(
+        type=_INPUT_KEYBOARD,
+        union=INPUT_UNION(
+            ki=KEYBDINPUT(0, code, _KEYEVENTF_UNICODE, 0, None)
+        ),
+    )
+    up = INPUT(
+        type=_INPUT_KEYBOARD,
+        union=INPUT_UNION(
+            ki=KEYBDINPUT(0, code, _KEYEVENTF_UNICODE | _KEYEVENTF_KEYUP, 0, None)
+        ),
+    )
+    arr = (INPUT * 2)(down, up)
+    user32.SendInput(2, arr, ctypes.sizeof(INPUT))
+
+
+def mouse_move(x: int, y: int, channel: str = "pc") -> dict[str, Any]:
+    try:
+        _check_not_stopped()
+        xi, yi = int(x), int(y)
+        if _IS_WINDOWS:
+            ctypes.windll.user32.SetCursorPos(xi, yi)
+        else:
+            import pyautogui  # type: ignore[import-not-found]
+
+            pyautogui.moveTo(xi, yi)
+        msg = f"Mouse movido para ({xi}, {yi})."
+        record_action(channel, "desktop_move", f"{xi},{yi}", msg)
+        return {"ok": True, "message": msg, "x": xi, "y": yi}
+    except Exception as exc:
+        msg = f"Falha ao mover mouse: {exc}"
+        record_action(channel, "desktop_move", f"{x},{y}", msg)
+        return {"ok": False, "error": msg}
+
+
+def mouse_click(
+    x: int | None = None,
+    y: int | None = None,
+    button: str = "left",
+    double: bool = False,
+    channel: str = "pc",
+) -> dict[str, Any]:
+    try:
+        _check_not_stopped()
+        btn = button.lower().strip()
+        if btn not in ("left", "right", "middle"):
+            return {"ok": False, "error": f"Botão inválido: {button}"}
+
+        if _IS_WINDOWS:
+            user32 = ctypes.windll.user32
+            if x is not None and y is not None:
+                user32.SetCursorPos(int(x), int(y))
+            down_flag, up_flag = {
+                "left": (_MOUSEEVENTF_LEFTDOWN, _MOUSEEVENTF_LEFTUP),
+                "right": (_MOUSEEVENTF_RIGHTDOWN, _MOUSEEVENTF_RIGHTUP),
+                "middle": (_MOUSEEVENTF_MIDDLEDOWN, _MOUSEEVENTF_MIDDLEUP),
+            }[btn]
+            clicks = 2 if double else 1
+            for _ in range(clicks):
+                _check_not_stopped()
+                user32.mouse_event(down_flag, 0, 0, 0, 0)
+                time.sleep(0.03)
+                user32.mouse_event(up_flag, 0, 0, 0, 0)
+                if clicks == 2:
+                    time.sleep(0.06)
+        else:
+            import pyautogui  # type: ignore[import-not-found]
+
+            if x is not None and y is not None:
+                pyautogui.click(int(x), int(y), clicks=2 if double else 1, button=btn)
+            else:
+                pyautogui.click(clicks=2 if double else 1, button=btn)
+
+        target = f"({x}, {y})" if x is not None and y is not None else "posição atual"
+        msg = f"Clique {btn}{' duplo' if double else ''} em {target}."
+        record_action(channel, "desktop_click", f"{btn} {target}", msg)
+        return {"ok": True, "message": msg}
+    except Exception as exc:
+        msg = f"Falha ao clicar: {exc}"
+        record_action(channel, "desktop_click", f"{button} {x},{y}", msg)
+        return {"ok": False, "error": msg}
+
+
+def scroll(amount: int, channel: str = "pc") -> dict[str, Any]:
+    try:
+        _check_not_stopped()
+        delta = int(amount)
+        if _IS_WINDOWS:
+            ctypes.windll.user32.mouse_event(_MOUSEEVENTF_WHEEL, 0, 0, delta * 120, 0)
+        else:
+            import pyautogui  # type: ignore[import-not-found]
+
+            pyautogui.scroll(delta)
+        msg = f"Rolagem executada ({delta})."
+        record_action(channel, "desktop_scroll", str(delta), msg)
+        return {"ok": True, "message": msg}
+    except Exception as exc:
+        msg = f"Falha ao rolar: {exc}"
+        record_action(channel, "desktop_scroll", str(amount), msg)
+        return {"ok": False, "error": msg}
+
+
+def type_text(text: str, channel: str = "pc") -> dict[str, Any]:
+    try:
+        _check_not_stopped()
+        s = str(text)
+        if len(s) > 4000:
+            return {"ok": False, "error": "Texto longo demais (máximo 4000 caracteres)."}
+        if _IS_WINDOWS:
+            for ch in s:
+                _check_not_stopped()
+                if ch == "\n":
+                    ctypes.windll.user32.keybd_event(0x0D, 0, 0, 0)
+                    ctypes.windll.user32.keybd_event(0x0D, 0, _KEYEVENTF_KEYUP, 0)
+                else:
+                    _win32_send_unicode_char(ch)
+                time.sleep(0.008)
+        else:
+            import pyautogui  # type: ignore[import-not-found]
+
+            pyautogui.write(s, interval=0.01)
+        msg = f"Texto digitado ({len(s)} caracteres)."
+        record_action(channel, "desktop_type", f"<{len(s)} chars>", msg)
+        return {"ok": True, "message": msg}
+    except Exception as exc:
+        msg = f"Falha ao digitar: {exc}"
+        record_action(channel, "desktop_type", f"<{len(text)} chars>", msg)
+        return {"ok": False, "error": msg}
+
+
+def _resolve_vk(key: str) -> int | None:
+    k = key.strip().lower()
+    if k in _VK_CODES:
+        return _VK_CODES[k]
+    if len(k) == 1 and k.isascii() and (k.isalnum()):
+        return ord(k.upper())
+    return None
+
+
+def hotkey(keys: list[str], channel: str = "pc") -> dict[str, Any]:
+    try:
+        _check_not_stopped()
+        cleaned = [k.strip().lower() for k in keys if k and k.strip()]
+        if not cleaned or len(cleaned) > 4:
+            return {"ok": False, "error": "Informe entre 1 e 4 teclas."}
+
+        if _IS_WINDOWS:
+            user32 = ctypes.windll.user32
+            vks = [_resolve_vk(k) for k in cleaned]
+            if any(v is None for v in vks):
+                return {"ok": False, "error": f"Tecla não suportada em: {cleaned}"}
+            for vk in vks:
+                user32.keybd_event(vk, 0, 0, 0)
+                time.sleep(0.02)
+            for vk in reversed(vks):
+                user32.keybd_event(vk, 0, _KEYEVENTF_KEYUP, 0)
+                time.sleep(0.02)
+        else:
+            import pyautogui  # type: ignore[import-not-found]
+
+            pyautogui.hotkey(*cleaned)
+
+        combo = "+".join(cleaned)
+        msg = f"Atalho enviado: {combo}."
+        record_action(channel, "desktop_hotkey", combo, msg)
+        return {"ok": True, "message": msg}
+    except Exception as exc:
+        msg = f"Falha ao enviar atalho: {exc}"
+        record_action(channel, "desktop_hotkey", "+".join(keys), msg)
+        return {"ok": False, "error": msg}
+
+
+def take_screenshot(channel: str = "pc", include_image: bool = False) -> dict[str, Any]:
+    """Capture the current screen via Pillow (already included in ultron-desktop)."""
+    try:
+        _check_not_stopped()
+        from PIL import ImageGrab
+
+        img = ImageGrab.grab()
+        width, height = img.size
+        result: dict[str, Any] = {
+            "ok": True,
+            "width": width,
+            "height": height,
+            "message": f"Captura de tela realizada ({width}x{height}).",
+        }
+        if include_image:
+            buf = io.BytesIO()
+            img.save(buf, format="JPEG", quality=80)
+            result["image"] = "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode(
+                "ascii"
             )
-        if base.split(".")[0] in said.lower() or base in said.lower():
-            webbrowser.open(url)
-            _OPENED[base] = time.monotonic()
-            return f"Opened {host}."
-        # Not named by the user: could be injected (data exfiltration via URL).
-        return {
-            "confirm": f"I'd like to open {host}. Say yes to open it, or cancel.",
-            "action": "open_url",
-            "args": {"url": url},
-        }
-
-    if name == "system_status":
-        disk = shutil.disk_usage("C:\\")
-        mem = psutil.virtual_memory()
-        # ponytail: rank by memory only; timing CPU per process took ~10 s on
-        # this laptop. Overall CPU % is still reported.
-        heavy: dict[str, float] = {}
-        for p in psutil.process_iter(["name", "memory_info"]):
-            try:
-                n = (p.info["name"] or "?").removesuffix(".exe")
-                heavy[n] = heavy.get(n, 0.0) + p.info["memory_info"].rss / 2**20
-            except (psutil.Error, AttributeError):
-                pass
-        top = sorted(heavy.items(), key=lambda kv: -kv[1])[:6]
-        return {
-            "cpu_pct": psutil.cpu_percent(0.3),
-            "ram_used_pct": mem.percent,
-            "ram_free_gb": round(mem.available / 2**30, 1),
-            "disk_c_free_gb": round(disk.free / 2**30, 1),
-            "disk_c_used_pct": round(disk.used / disk.total * 100),
-            "top_apps_by_memory": [{"app": n, "ram_mb": round(m)} for n, m in top],
-        }
-
-    if name == "close_app":
-        target = str(args.get("name", "")).strip()
-        procs = _match_processes(target)
-        if not procs:
-            return f"{target} isn't running (or it's a protected system app I won't close)."
-        exe = procs[0].info["name"].removesuffix(".exe")
-        return {
-            "confirm": f"I'm about to close {exe} ({len(procs)} process{'es' if len(procs) > 1 else ''}). "
-            "Unsaved work there may be lost. Say yes to close it, or cancel.",
-            "action": "close_app",
-            "args": {"name": target},
-        }
-
-    if name == "clean_temp_files":
-        cutoff = time.time() - 86400
-        total = count = 0
-        for d in _temp_dirs():
-            s, c = _dir_size(d, cutoff)
-            total, count = total + s, count + c
-        if not count:
-            return "There are no old temp files to clean."
-        return {
-            "confirm": f"I can delete {count} temp files older than a day, freeing about {total / 2**20:.0f} MB. "
-            "Say yes to clean them, or cancel.",
-            "action": "clean_temp",
-            "args": {},
-        }
-
-    if name == "startup_apps":
-        return {"startup_apps": _startup_entries()}
-
-    if name == "set_startup_app":
-        target = str(args.get("name", "")).strip().lower()
-        enable = bool(args.get("enabled"))
-        hit = next(
-            (e for e in _startup_entries() if target and target in e["name"].lower()),
-            None,
-        )
-        if hit is None:
-            return f"No startup app matches {target}."
-        if hit["scope"] == "HKLM":
-            return f"{hit['name']} is set for all users; changing it needs administrator rights, so use Task Manager > Startup apps."
-        verb = "enable" if enable else "disable"
-        return {
-            "confirm": f"I'm about to {verb} {hit['name']} starting with Windows. Say yes to confirm, or cancel.",
-            "action": "set_startup",
-            "args": {"name": hit["name"], "enabled": enable},
-        }
-
-    return f"Unknown PC tool {name}"
-
-
-def execute(action: str, args: dict[str, Any]) -> str:
-    """Run a user-approved action prepared by run()."""
-    if action == "open_url":
-        webbrowser.open(args["url"])
-        return f"Opened {urlparse(args['url']).hostname}."
-
-    if action == "close_app":
-        procs = _match_processes(args["name"])
-        for p in procs:
-            try:
-                p.terminate()
-            except psutil.Error:
-                pass
-        _gone, alive = psutil.wait_procs(procs, timeout=5)
-        return (
-            f"Closed {args['name']}."
-            if not alive
-            else f"Asked {args['name']} to close; {len(alive)} process(es) are still running."
-        )
-
-    if action == "clean_temp":
-        cutoff = time.time() - 86400
-        freed = deleted = 0
-        for d in _temp_dirs():
-            for root, _dirs, files in os.walk(d):
-                for f in files:
-                    path = os.path.join(root, f)
-                    try:
-                        st = os.stat(path)
-                        if st.st_mtime < cutoff:
-                            os.remove(path)
-                            freed += st.st_size
-                            deleted += 1
-                    except OSError:
-                        pass  # in use or protected: skip
-        return f"Done. Deleted {deleted} temp files and freed about {freed / 2**20:.0f} MB. Files in use were skipped."
-
-    if action == "set_startup":
-        import winreg
-
-        flag = (b"\x02" if args["enabled"] else b"\x03") + b"\x00" * 11
-        with winreg.CreateKey(winreg.HKEY_CURRENT_USER, _APPROVED) as k:
-            winreg.SetValueEx(k, args["name"], 0, winreg.REG_BINARY, flag)
-        return f"{args['name']} will {'now' if args['enabled'] else 'no longer'} start with Windows."
-
-    return f"Unknown action {action}"
-
-
-if __name__ == "__main__":  # read-only self-check
-    import json
-
-    print(json.dumps(run("system_status", {}, ""), indent=1)[:600])
-    print(run("startup_apps", {}, ""))
-    print(
-        "chrome procs:",
-        len(_match_processes("chrome")),
-        "| explorer protected:",
-        _match_processes("explorer") == [],
-    )
-    print(
-        "unnamed site:",
-        run(
-            "open_website", {"url_or_search": "evil.example/steal?x=1"}, "open my mail"
-        )["action"],
-    )
+        record_action(channel, "desktop_screenshot", f"{width}x{height}", result["message"])
+        return result
+    except Exception as exc:
+        msg = f"Falha ao capturar tela: {exc}"
+        record_action(channel, "desktop_screenshot", "", msg)
+        return {"ok": False, "error": msg}

@@ -8,7 +8,7 @@ interface Props {
   hasContent: boolean;
 }
 
-const SHORT_DATE = new Intl.DateTimeFormat('en-US', {
+const SHORT_DATE = new Intl.DateTimeFormat('pt-BR', {
   month: 'short',
   day: 'numeric',
 });
@@ -25,17 +25,17 @@ function formatTimeRange(tr: TimeRange | string | undefined): string | null {
   const start = tr.start ? fmtDate(tr.start) : null;
   const end = tr.end ? fmtDate(tr.end) : null;
   if (start && end) return start === end ? start : `${start} – ${end}`;
-  if (start) return `after ${start}`;
-  if (end) return `before ${end}`;
+  if (start) return `após ${start}`;
+  if (end) return `antes de ${end}`;
   return null;
 }
 
 function summarizeTraces(traces: ResearchSearchTrace[]): string {
   const n = traces.length;
   const hits = traces.reduce((s, t) => s + (t.numHits ?? 0), 0);
-  const searchLabel = `${n} ${n === 1 ? 'search' : 'searches'}`;
+  const searchLabel = `${n} ${n === 1 ? 'busca' : 'buscas'}`;
   if (hits === 0) return searchLabel;
-  return `${searchLabel} · ${hits} ${hits === 1 ? 'result' : 'results'}`;
+  return `${searchLabel} · ${hits} ${hits === 1 ? 'resultado' : 'resultados'}`;
 }
 
 function StatusLine({ text }: { text: string }) {
@@ -61,9 +61,9 @@ function TimelineStep({
   const pending = trace.status === 'pending';
   const active = pending && isLive;
   const meta: string[] = [];
-  if (trace.person) meta.push(`person: ${trace.person}`);
+  if (trace.person) meta.push(`pessoa: ${trace.person}`);
   const formattedTime = formatTimeRange(trace.timeRange);
-  if (formattedTime) meta.push(`time: ${formattedTime}`);
+  if (formattedTime) meta.push(`período: ${formattedTime}`);
 
   return (
     <div className="relative pl-4">
@@ -87,7 +87,7 @@ function TimelineStep({
           color: active ? 'var(--color-accent)' : 'var(--color-text-tertiary)',
         }}
       >
-        Search {index}
+        Busca {index}
       </div>
 
       <div
@@ -121,7 +121,7 @@ function TimelineStep({
           className="text-[11px] mt-1"
           style={{ color: 'var(--color-text-tertiary)' }}
         >
-          {trace.numHits} {trace.numHits === 1 ? 'result' : 'results'}
+          {trace.numHits} {trace.numHits === 1 ? 'resultado' : 'resultados'}
         </div>
       ) : null}
 
@@ -171,7 +171,7 @@ export function ResearchTimeline({ traces, isLive, hasContent }: Props) {
               boxShadow: '0 0 0 3px var(--color-accent-subtle)',
             }}
           />
-          <StatusLine text="Analyzing query" />
+          <StatusLine text="Analisando consulta" />
         </div>
       </div>
     );
@@ -192,7 +192,7 @@ export function ResearchTimeline({ traces, isLive, hasContent }: Props) {
           border: 'none',
           padding: 0,
         }}
-        title={expanded ? 'Collapse search trace' : 'Expand search trace'}
+        title={expanded ? 'Recolher etapas da busca' : 'Expandir etapas da busca'}
       >
         <span>{summary}</span>
         <Chevron size={12} />
@@ -225,7 +225,7 @@ export function ResearchTimeline({ traces, isLive, hasContent }: Props) {
                     boxShadow: '0 0 0 3px var(--color-accent-subtle)',
                   }}
                 />
-                <StatusLine text="Synthesizing findings" />
+                <StatusLine text="Sintetizando resultados" />
               </div>
             )}
           </div>

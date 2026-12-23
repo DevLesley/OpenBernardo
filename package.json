@@ -1,0 +1,15 @@
+{
+  "name": "openbernardo-workspace",
+  "private": true,
+  "type": "module",
+  "workspaces": [
+    "Bernardo/frontend"
+  ],
+  "scripts": {
+    "dev": "npm --prefix Bernardo/frontend run dev",
+    "build": "npm --prefix Bernardo/frontend run build",
+    "preview": "npm --prefix Bernardo/frontend run preview",
+    "lint": "npm --prefix Bernardo/frontend run lint",
+    "test": "npm --prefix Bernardo/frontend run test"
+  }
+}

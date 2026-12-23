@@ -1,4 +1,4 @@
-﻿[CmdletBinding()]
+[CmdletBinding()]
 param([switch]$Launch)
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -121,6 +121,12 @@ function Install-Winget([string]$Id,[string]$Name) {
   if($LASTEXITCODE -ne 0){throw "Falha na instalacao de $Name (winget $LASTEXITCODE)."}
   Refresh-Path
 }
+function Get-SafeHash([string]$Path) {
+  if (Test-Path $Path) {
+    return (Get-FileHash $Path -Algorithm SHA256).Hash
+  }
+  return 'missing'
+}
 function Start-LoggedProcess([string]$Exe,[string[]]$Arguments,[string]$Work,[string]$Out,[string]$Err,[string]$Label) {
   Remove-Item $Out,$Err -Force -ErrorAction SilentlyContinue
   $p=Start-Process -FilePath $Exe -ArgumentList $Arguments -WorkingDirectory $Work -PassThru -WindowStyle Hidden -RedirectStandardOutput $Out -RedirectStandardError $Err
@@ -157,7 +163,7 @@ try {
   }
   if(-not $uv){throw 'uv nao foi encontrado depois da instalacao.'}
 
-  # Node.js: Node 26 is valid for the project's >=22.22 engine; npm must be 11.x.
+  # Node.js >= 22.22 e npm >= 10 (nao falha se nao tiver permissao global para atualizar npm).
   Refresh-Path
   $nodeExe=$null
   foreach($candidate in @("$env:ProgramFiles\nodejs\node.exe","${env:ProgramFiles(x86)}\nodejs\node.exe","$env:LOCALAPPDATA\Programs\nodejs\node.exe")){
@@ -169,22 +175,27 @@ try {
   if(-not $nodeExe){throw 'Node.js foi instalado, mas node.exe nao foi localizado. Reinicie o Windows e tente novamente.'}
   $nodeDir=Split-Path -Parent $nodeExe
   if($env:Path -notlike "*$nodeDir*"){$env:Path="$nodeDir;$env:Path"}
-  $npm=Get-Command npm -ErrorAction SilentlyContinue
-  if(-not $npm){$npmPath=Join-Path $nodeDir 'npm.cmd';if(Test-Path $npmPath){$npm=$npmPath}}
-  if(-not $npm){throw 'Node.js existe, mas npm nao foi encontrado.'}
+  $npmCmd=Get-Command npm.cmd -ErrorAction SilentlyContinue
+  if(-not $npmCmd){$npmPath=Join-Path $nodeDir 'npm.cmd';if(Test-Path $npmPath){$npmCmd=$npmPath}}
+  if(-not $npmCmd){throw 'Node.js existe, mas npm.cmd nao foi encontrado.'}
+  $npmExe=if($npmCmd -is [string]){$npmCmd}else{$npmCmd.Source}
   $nodeVer=(& $nodeExe --version 2>&1 | Out-String).Trim()
-  if($nodeVer -notmatch '^v(\d+)\.(\d+)' -or [version]"$($Matches[1]).$($Matches[2])" -lt [version]'22.22'){throw "Versao Node.js nao suportada pelo projeto: $nodeVer"}
-  $npmVer=(& npm --version 2>&1 | Out-String).Trim()
-  if($npmVer -notmatch '^11\.'){
-    Say "Ajustando npm para versao 11 (atual: $npmVer)..."
-    & npm install --global npm@11.19.0
-    if($LASTEXITCODE -ne 0){throw 'Nao foi possivel instalar npm 11.19.0.'}
+  if($nodeVer -notmatch '^v(\d+)\.(\d+)' -or [version]"$($Matches[1]).$($Matches[2])" -lt [version]'22.22'){throw "Versao Node.js nao suportada pelo projeto: $nodeVer (minimo v22.22)"}
+  $npmVer=(& $npmExe --version 2>&1 | Out-String).Trim()
+  if($npmVer -notmatch '^(\d+)\.' -or [int]$Matches[1] -lt 10){
+    Say "Atualizando npm para versao 11 (atual: $npmVer)..." 'Yellow'
+    & $npmExe install --global npm@11.19.0 2>&1 | Out-Null
+    if($LASTEXITCODE -ne 0){
+      Say "Aviso: nao foi possivel atualizar o npm globalmente. Continuando com npm $npmVer." 'Yellow'
+    } else {
+      $npmVer=(& $npmExe --version 2>&1 | Out-String).Trim()
+    }
   }
-  Say "Node.js $nodeVer e npm $((& npm --version 2>&1 | Out-String).Trim()) detectados." 'Green'
+  Say "Node.js $nodeVer e npm $npmVer detectados." 'Green'
 
   foreach($folder in @('models','skills','logs')){New-Item -ItemType Directory -Force -Path (Join-Path $Root $folder)|Out-Null}
 
-  # Motor llama.cpp que acompanha o projeto (sem Ollama).
+  # Motor llama.cpp que acompanha o projeto (sem Ollama obrigatorio).
   $llamaDir = Join-Path $Root 'llama'
   $llama = Join-Path $llamaDir 'llama-server.exe'
   if (-not (Test-Path $llama)) {
@@ -196,11 +207,11 @@ try {
       Invoke-WebRequest -Uri $zipUrl -OutFile $zipPath -UseBasicParsing
       Expand-Archive -Path $zipPath -DestinationPath $llamaDir -Force
       Remove-Item $zipPath -Force -ErrorAction SilentlyContinue
-      # The zip usually extracts to a subfolder; move files up if needed
-      $extracted = Get-ChildItem $llamaDir -Directory | Where-Object { $_.Name -like 'llama*' -or $_.Name -like 'bin*' } | Select-Object -First 1
-      if ($extracted) {
-        Get-ChildItem $extracted.FullName | Move-Item -Destination $llamaDir -Force
-        Remove-Item $extracted.FullName -Recurse -Force -ErrorAction SilentlyContinue
+      # Localiza llama-server.exe mesmo se o ZIP extrair em subpasta com qualquer nome.
+      $foundLlama = Get-ChildItem $llamaDir -Recurse -Filter 'llama-server.exe' | Select-Object -First 1
+      if ($foundLlama -and $foundLlama.DirectoryName -ne $llamaDir) {
+        Get-ChildItem $foundLlama.DirectoryName -Force | Move-Item -Destination $llamaDir -Force
+        Remove-Item $foundLlama.DirectoryName -Recurse -Force -ErrorAction SilentlyContinue
       }
     } catch {
       throw "Falha ao baixar o llama-server: $($_.Exception.Message). Baixe manualmente de $zipUrl e extraia em llama\"
@@ -210,7 +221,14 @@ try {
     }
     Say 'Motor llama.cpp baixado com sucesso.' 'Green'
   }
-  function Test-Llama { try { $p = Start-Process $llama -ArgumentList '--version' -PassThru -Wait -WindowStyle Hidden; return $p.ExitCode -eq 0 } catch { return $false } }
+  function Test-Llama {
+    try {
+      $p = Start-Process -FilePath $llama -ArgumentList '--version' -WorkingDirectory $llamaDir -PassThru -Wait -WindowStyle Hidden
+      return $p.ExitCode -eq 0
+    } catch {
+      return $false
+    }
+  }
   if (-not (Test-Llama)) {
     Install-Winget 'Microsoft.VCRedist.2015+.x64' 'Microsoft Visual C++ Redistributable'
     if (-not (Test-Llama)) { throw 'O llama-server nao executa neste Windows. Reinicie o computador e tente novamente.' }
@@ -218,31 +236,66 @@ try {
 
   $appHome=Join-Path $env:LOCALAPPDATA 'Bernardo'
   New-Item -ItemType Directory -Force -Path $appHome|Out-Null
+  $configSource=Join-Path $Root 'configs\ultron\config.toml'
+  if(-not (Test-Path $configSource)){
+    throw "Arquivo de configuracao ausente: $configSource"
+  }
   $configPath=Join-Path $appHome 'config.toml'
-  Copy-Item (Join-Path $Root 'configs\ultron\config.toml') $configPath -Force
+  Copy-Item $configSource $configPath -Force
   $env:OPENJARVIS_HOME=$appHome
   $env:OPENJARVIS_CONFIG=$configPath
 
+  # Verifica se os arquivos principais do backend estao presentes antes de iniciar.
+  $pyprojectPath = Join-Path $Root 'pyproject.toml'
+  $frontendPkgPath = Join-Path $Root 'frontend\package.json'
+  $desktopEntry = Join-Path $Root 'src\ultron\ultron_desktop.py'
+  $serverEntry = Join-Path $Root 'src\ultron\server\app.py'
+  $pcControlEntry = Join-Path $Root 'src\ultron\server\pc_control.py'
+  if(-not (Test-Path $pyprojectPath)){ throw "Arquivo ausente: $pyprojectPath" }
+  if(-not (Test-Path $frontendPkgPath)){ throw "Arquivo ausente: $frontendPkgPath" }
+  if(-not (Test-Path $desktopEntry)){ throw "Arquivo de inicializacao ausente: $desktopEntry" }
+  if(-not (Test-Path $serverEntry)){ throw "Servidor ausente: $serverEntry" }
+  if(-not (Test-Path $pcControlEntry)){ throw "Modulo de controle do PC ausente: $pcControlEntry" }
+
   # So reinstala quando as dependencias (ou a pasta do projeto) mudam:
   # reinstalar com o Bernardo aberto falha porque os arquivos estao em uso.
+  $venvPython=Join-Path $Root '.venv\Scripts\python.exe'
   $pythonw=Join-Path $Root '.venv\Scripts\pythonw.exe'
   $stampFile=Join-Path $Root 'logs\install.stamp'
   $stamp=$Root
-  foreach($f in @('uv.lock','pyproject.toml','frontend\package-lock.json')){$stamp+=';'+(Get-FileHash (Join-Path $Root $f)).Hash}
-  $installed=(Test-Path $pythonw) -and (Test-Path (Join-Path $Root 'frontend\node_modules')) -and (Test-Path $stampFile) -and ((Get-Content $stampFile -Raw).Trim() -eq $stamp)
+  foreach($f in @('uv.lock','pyproject.toml','frontend\package-lock.json','frontend\package.json')){
+    $stamp+=';'+(Get-SafeHash (Join-Path $Root $f))
+  }
+  $installed=(Test-Path $venvPython) -and (Test-Path (Join-Path $Root 'frontend\node_modules')) -and (Test-Path $stampFile) -and ((Get-Content $stampFile -Raw).Trim() -eq $stamp)
   if(-not $installed){
+    $uvArgs = @('sync','--python','3.12','--extra','desktop','--extra','ultron-desktop','--extra','browser')
+    if (Test-Path (Join-Path $Root 'uv.lock')) {
+      $uvArgs = @('sync','--frozen','--python','3.12','--extra','desktop','--extra','ultron-desktop','--extra','browser')
+    } else {
+      Say 'uv.lock ausente — executando uv sync sem --frozen...' 'Yellow'
+    }
     Say 'Instalando dependencias Python (a primeira vez demora varios minutos)...'
-    Start-LoggedProcess $uv.Source @('sync','--frozen','--python','3.12','--extra','desktop','--extra','ultron-desktop','--extra','browser') $Root (Join-Path $Root 'logs\uv.log') (Join-Path $Root 'logs\uv-error.log') 'Python'
+    Start-LoggedProcess $uv.Source $uvArgs $Root (Join-Path $Root 'logs\uv.log') (Join-Path $Root 'logs\uv-error.log') 'Python'
+
     Say 'Instalando a interface...'
-    Start-LoggedProcess (Get-Command npm.cmd).Source @('ci','--no-fund','--no-audit') (Join-Path $Root 'frontend') (Join-Path $Root 'logs\npm.log') (Join-Path $Root 'logs\npm-error.log') 'Interface'
+    $npmArgs = if (Test-Path (Join-Path $Root 'frontend\package-lock.json')) {
+      @('ci','--no-fund','--no-audit')
+    } else {
+      @('install','--no-fund','--no-audit')
+    }
+    Start-LoggedProcess $npmExe $npmArgs (Join-Path $Root 'frontend') (Join-Path $Root 'logs\npm.log') (Join-Path $Root 'logs\npm-error.log') 'Interface'
     Set-Content -Path $stampFile -Value $stamp -Encoding UTF8
+  }
+
+  if(-not (Test-Path $venvPython)){
+    throw 'python.exe nao foi encontrado no ambiente virtual (.venv\Scripts\python.exe).'
   }
 
   # Modelos de voz (Whisper) baixados aqui, para o servidor nao travar ao abrir.
   $voiceStamp=Join-Path $Root 'logs\whisper-base.stamp'
   if(-not (Test-Path $voiceStamp)){
     Say 'Baixando o reconhecimento de voz em portugues (cerca de 220 MB, so na primeira vez)...'
-    Start-LoggedProcess (Join-Path $Root '.venv\Scripts\python.exe') @('-c','"from faster_whisper import download_model as d; d(''tiny''); d(''base'')"') $Root (Join-Path $Root 'logs\voz.log') (Join-Path $Root 'logs\voz-error.log') 'Voz'
+    Start-LoggedProcess $venvPython @('-c',"`"from faster_whisper import download_model as d; d('tiny'); d('base')`"") $Root (Join-Path $Root 'logs\voz.log') (Join-Path $Root 'logs\voz-error.log') 'Voz'
     Set-Content -Path $voiceStamp -Value 'ok'
   }
 
@@ -250,9 +303,10 @@ try {
     Say 'Nenhum modelo .gguf em models\. O Bernardo abre mesmo assim; coloque o arquivo la quando quiser.' 'Yellow'
   }
   if($Launch){
-    if(-not (Test-Path $pythonw)){throw 'pythonw.exe nao apareceu no ambiente virtual criado pelo uv.'}
+    $env:PYTHONPATH = Join-Path $Root 'src'
+    $launcher = if (Test-Path $pythonw) { $pythonw } else { $venvPython }
     # Start-Process herda o ambiente; funciona com nomes de usuario acentuados.
-    Start-Process -FilePath $pythonw -ArgumentList '-m','ultron.ultron_desktop','--open' -WorkingDirectory $Root
+    Start-Process -FilePath $launcher -ArgumentList '-m','ultron.ultron_desktop','--open' -WorkingDirectory $Root
   }
   Say 'Bernardo foi iniciado.' 'Green'
   Start-Sleep -Seconds 2

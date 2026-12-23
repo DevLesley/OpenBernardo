@@ -12,9 +12,9 @@ import { isEmbedOnlyModel } from '../lib/model-capabilities';
 import { InferenceRecoveryButton, InferenceSourceSetup } from './InferenceSourceSetup';
 
 const STEPS = [
-  { key: 'ollama_ready', label: 'Inference Engine', icon: Cpu, detail: 'Starting Ollama...' },
-  { key: 'model_ready', label: 'AI Model', icon: Database, detail: 'Loading model...' },
-  { key: 'server_ready', label: 'API Server', icon: Server, detail: 'Starting server...' },
+  { key: 'ollama_ready', label: 'Motor de Inferência', icon: Cpu, detail: 'Iniciando Ollama...' },
+  { key: 'model_ready', label: 'Modelo de IA', icon: Database, detail: 'Carregando modelo...' },
+  { key: 'server_ready', label: 'Servidor de API', icon: Server, detail: 'Iniciando servidor...' },
 ] as const;
 
 type StepKey = (typeof STEPS)[number]['key'];
@@ -58,7 +58,7 @@ function StepRow({
           {label}
         </div>
         <div className="text-xs truncate" style={{ color: 'var(--color-text-tertiary)', maxWidth: '280px' }}>
-          {done ? 'Ready' : active ? detail : 'Waiting...'}
+          {done ? 'Pronto' : active ? detail : 'Aguardando...'}
         </div>
       </div>
       <div className="shrink-0">
@@ -178,10 +178,10 @@ export function SetupScreen({ onReady }: { onReady: () => void }) {
           </h1>
           <p className="text-sm" style={{ color: 'var(--color-text-secondary)' }}>
             {!statusChecked
-              ? 'Checking your saved setup...'
+              ? 'Verificando sua configuração salva...'
               : status?.source === 'custom'
-                ? 'Connecting to your AI server...'
-                : 'Setting up your local AI...'}
+                ? 'Conectando ao seu servidor de IA...'
+                : 'Configurando sua IA local...'}
           </p>
         </div>
 
@@ -189,9 +189,9 @@ export function SetupScreen({ onReady }: { onReady: () => void }) {
         <div className="flex flex-col gap-2 mb-8">
           {(status?.source === 'custom'
             ? [
-                { key: 'ollama_ready' as const, label: 'Inference Engine', icon: Cpu, detail: 'Connecting to your server...' },
-                { key: 'model_ready' as const, label: 'Endpoint', icon: Database, detail: 'Checking endpoint...' },
-                { key: 'server_ready' as const, label: 'API Server', icon: Server, detail: 'Starting server...' },
+                { key: 'ollama_ready' as const, label: 'Motor de Inferência', icon: Cpu, detail: 'Conectando ao seu servidor...' },
+                { key: 'model_ready' as const, label: 'Endpoint', icon: Database, detail: 'Verificando endpoint...' },
+                { key: 'server_ready' as const, label: 'Servidor de API', icon: Server, detail: 'Iniciando servidor...' },
               ]
             : STEPS
           ).map((step) => (

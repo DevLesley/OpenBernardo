@@ -110,7 +110,7 @@ export function ToolCallCard({ toolCall }: Props) {
                   marginBottom: 3,
                 }}
               >
-                args
+                argumentos
               </div>
               <pre
                 className="p-1.5 rounded overflow-auto"
@@ -139,7 +139,7 @@ export function ToolCallCard({ toolCall }: Props) {
                   marginBottom: 3,
                 }}
               >
-                result
+                resultado
               </div>
               <pre
                 className="p-1.5 rounded overflow-auto"
