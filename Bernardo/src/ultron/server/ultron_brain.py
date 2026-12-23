@@ -1,4 +1,4 @@
-"""Bernardo local brain: routes direct PC commands and streaming local GGUF inference."""
+"""Bernardo local brain: direct PC commands, bulletproof GGUF models/ manager, and SSE streaming."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ import re
 import socket
 import subprocess
 import threading
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -26,10 +27,18 @@ _OLLAMA_FALLBACK_URL = "http://127.0.0.1:11435"
 _IS_WINDOWS = platform.system() == "Windows"
 _CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
 
+_MIN_GGUF_BYTES = 1024 * 1024  # 1 MB minimum to filter empty/partial/HTML files
+_SPLIT_SHARD_RE = re.compile(r"-(\d{5})-of-(\d{5})\.gguf$", re.IGNORECASE)
+_GENERIC_ALIASES = {"", "ultron-free", "qwen3.5:2b", "local", "default"}
+
 _llama_lock = threading.Lock()
 _managed_proc: subprocess.Popen[bytes] | None = None
 _managed_log: Any = None
+_managed_log_path: Path | None = None
+_managed_log_offset: int = 0
 _managed_model: Path | None = None
+_last_engine_error: str = ""
+_last_reply_ms: int = 0
 
 _OPEN_APP_RE = re.compile(
     r"^\s*(?:por favor\s+)?(?:abr[ae]|abrir|inicia|iniciar|execute|executar|open)\s+"
@@ -69,10 +78,73 @@ def _port_open(host: str, port: int) -> bool:
         return False
 
 
-def find_gguf_models() -> list[Path]:
+def _is_valid_gguf_header(path: Path) -> tuple[bool, str]:
+    """Verify the file looks like a real GGUF model (magic bytes + sane size)."""
+    try:
+        size = path.stat().st_size
+    except OSError as exc:
+        return False, f"Erro ao ler arquivo: {exc}"
+    if size < _MIN_GGUF_BYTES:
+        return False, f"Arquivo pequeno demais ({size} bytes) — download incompleto?"
+    try:
+        with open(path, "rb") as fh:
+            magic = fh.read(4)
+    except OSError as exc:
+        return False, f"Não foi possível abrir o arquivo: {exc}"
+    if magic != b"GGUF":
+        return False, "Cabeçalho inválido (não é um arquivo GGUF válido)."
+    return True, ""
+
+
+def _is_non_chat_gguf(name: str) -> bool:
+    low = name.lower()
+    if "mmproj" in low or "projector" in low:
+        return True
+    m = _SPLIT_SHARD_RE.search(low)
+    if m and m.group(1) != "00001":
+        return True
+    return False
+
+
+def inspect_gguf_models() -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Inspect models/ returning (valid_models, invalid_files)."""
+    valid: list[dict[str, Any]] = []
+    invalid: list[dict[str, Any]] = []
     if not _MODELS_DIR.exists():
-        return []
-    return [p for p in sorted(_MODELS_DIR.rglob("*.gguf")) if p.is_file()]
+        return valid, invalid
+
+    root_resolved = _MODELS_DIR.resolve()
+    for path in sorted(_MODELS_DIR.rglob("*.gguf")):
+        if not path.is_file():
+            continue
+        if _is_non_chat_gguf(path.name):
+            continue
+        try:
+            rel = path.resolve().relative_to(root_resolved).as_posix()
+        except ValueError:
+            rel = path.name
+        ok, reason = _is_valid_gguf_header(path)
+        if not ok:
+            invalid.append({"id": rel, "name": path.name, "reason": reason})
+            continue
+        stat = path.stat()
+        valid.append(
+            {
+                "id": rel,
+                "name": path.name,
+                "stem": path.stem,
+                "path": path,
+                "size_bytes": stat.st_size,
+                "size_mb": round(stat.st_size / (1024 * 1024), 1),
+                "mtime": int(stat.st_mtime),
+            }
+        )
+    return valid, invalid
+
+
+def find_gguf_models() -> list[Path]:
+    valid, _ = inspect_gguf_models()
+    return [entry["path"] for entry in valid]
 
 
 def find_llama_exe() -> Path | None:
@@ -82,24 +154,37 @@ def find_llama_exe() -> Path | None:
 
 
 def resolve_gguf_path(requested: str | None) -> Path | None:
-    models = find_gguf_models()
-    if not models:
+    valid, _ = inspect_gguf_models()
+    if not valid:
         return None
-    if not requested:
-        return models[0]
-    req = requested.strip()
-    if not req or req in {"ultron-free", "qwen3.5:2b", "local"}:
-        return models[0]
-    req_low = req.lower()
-    models_root = _MODELS_DIR.resolve()
-    for p in models:
-        try:
-            rel = p.relative_to(models_root).as_posix().lower()
-        except ValueError:
-            rel = p.name.lower()
-        if req_low in {rel, p.name.lower(), p.stem.lower()}:
-            return p
+    req = (requested or "").strip()
+    if req.lower() in _GENERIC_ALIASES:
+        return valid[0]["path"]
+    req_low = req.lower().replace("\\", "/")
+    req_stem = Path(req).stem.lower()
+    for entry in valid:
+        if req_low in {entry["id"].lower(), entry["name"].lower(), entry["stem"].lower()}:
+            return entry["path"]
+    for entry in valid:
+        if req_stem and entry["stem"].lower() == req_stem:
+            return entry["path"]
     return None
+
+
+def _read_log_tail(log_path: Path | None, offset: int = 0, max_chars: int = 400) -> str:
+    if log_path is None or not log_path.is_file():
+        return ""
+    try:
+        with open(log_path, "rb") as fh:
+            size = fh.seek(0, os.SEEK_END)
+            start = min(offset, size) if offset > 0 else max(0, size - 2048)
+            fh.seek(start)
+            text = fh.read().decode("utf-8", errors="replace").strip()
+        lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+        snippet = " | ".join(lines[-4:])
+        return snippet[-max_chars:]
+    except OSError:
+        return ""
 
 
 def _cleanup_managed_llama() -> None:
@@ -128,6 +213,31 @@ def get_managed_llama_proc() -> subprocess.Popen[bytes] | None:
     return _managed_proc
 
 
+def _spawn_llama_attempt(
+    exe: Path,
+    cmd: list[str],
+    llama_log_path: Path,
+) -> tuple[subprocess.Popen[bytes] | None, Any, int, str]:
+    offset = llama_log_path.stat().st_size if llama_log_path.exists() else 0
+    log_file = open(llama_log_path, "ab")
+    kwargs: dict[str, Any] = {
+        "cwd": str(exe.parent),
+        "stdout": log_file,
+        "stderr": subprocess.STDOUT,
+        "stdin": subprocess.DEVNULL,
+        "shell": False,
+    }
+    if _IS_WINDOWS:
+        kwargs["creationflags"] = _CREATE_NO_WINDOW
+
+    try:
+        proc = subprocess.Popen(cmd, **kwargs)
+        return proc, log_file, offset, ""
+    except OSError as exc:
+        log_file.close()
+        return None, None, offset, str(exc)
+
+
 def start_llama_server(
     model_path: Path | None = None,
     *,
@@ -135,72 +245,182 @@ def start_llama_server(
     log_dir: Path | None = None,
     port: int | None = None,
 ) -> tuple[bool, str]:
-    """Start (or restart) the local llama-server binary for a GGUF in models/."""
-    global _managed_proc, _managed_log, _managed_model
+    """Start (or restart) llama-server for a valid GGUF, with automatic CPU-safe fallback."""
+    global _managed_proc, _managed_log, _managed_log_path, _managed_log_offset
+    global _managed_model, _last_engine_error
+
     target_port = port or _DEFAULT_LLAMA_PORT
     with _llama_lock:
         exe = find_llama_exe()
         if exe is None:
-            return False, "llama-server não encontrado na pasta llama/."
+            _last_engine_error = "llama-server não encontrado na pasta llama/."
+            return False, _last_engine_error
 
-        selected = model_path or (find_gguf_models()[0] if find_gguf_models() else None)
+        valid, invalid = inspect_gguf_models()
+        selected = model_path or (valid[0]["path"] if valid else None)
         if selected is None:
-            return False, "Nenhum arquivo .gguf encontrado na pasta models/."
+            if invalid:
+                bad = invalid[0]
+                _last_engine_error = f"Modelo inválido em models/: {bad['name']} ({bad['reason']})"
+            else:
+                _last_engine_error = "Nenhum arquivo .gguf válido encontrado na pasta models/."
+            return False, _last_engine_error
 
-        # Security: strictly require the model file to stay inside models/.
         resolved_models = _MODELS_DIR.resolve()
         resolved_target = selected.resolve()
         if not str(resolved_target).startswith(str(resolved_models)):
-            return False, "Caminho de modelo inválido (fora da pasta models/)."
+            _last_engine_error = "Caminho de modelo inválido (fora da pasta models/)."
+            return False, _last_engine_error
+
+        ok_hdr, hdr_reason = _is_valid_gguf_header(resolved_target)
+        if not ok_hdr:
+            _last_engine_error = f"{resolved_target.name}: {hdr_reason}"
+            return False, _last_engine_error
 
         if not force_restart and _port_open("127.0.0.1", target_port):
+            if _managed_model is None:
+                _managed_model = resolved_target
+            _last_engine_error = ""
             return True, f"llama-server já está ativo na porta {target_port}."
 
         if force_restart:
             _cleanup_managed_llama()
 
         target_log_dir = log_dir or _log_dir()
-        log_file = open(target_log_dir / "llama-server.log", "ab")
-        cmd = [
-            str(exe),
-            "-m",
-            str(resolved_target),
-            "--host",
-            "127.0.0.1",
-            "--port",
-            str(target_port),
-            "-c",
-            "4096",
-            "--alias",
-            resolved_target.stem,
+        llama_log_path = target_log_dir / "llama-server.log"
+
+        attempts = [
+            (
+                "padrão",
+                [
+                    str(exe),
+                    "-m",
+                    str(resolved_target),
+                    "--host",
+                    "127.0.0.1",
+                    "--port",
+                    str(target_port),
+                    "-c",
+                    "4096",
+                    "--alias",
+                    resolved_target.stem,
+                ],
+            ),
+            (
+                "CPU seguro",
+                [
+                    str(exe),
+                    "-m",
+                    str(resolved_target),
+                    "--host",
+                    "127.0.0.1",
+                    "--port",
+                    str(target_port),
+                    "-c",
+                    "2048",
+                    "-ngl",
+                    "0",
+                ],
+            ),
         ]
-        kwargs: dict[str, Any] = {
-            "cwd": str(exe.parent),
-            "stdout": log_file,
-            "stderr": subprocess.STDOUT,
-            "stdin": subprocess.DEVNULL,
-            "shell": False,
-        }
-        if _IS_WINDOWS:
-            kwargs["creationflags"] = _CREATE_NO_WINDOW
 
-        logging.info(
-            "Iniciando llama-server com %s (alias=%s) na porta %d...",
-            resolved_target.name,
-            resolved_target.stem,
-            target_port,
-        )
-        try:
-            proc = subprocess.Popen(cmd, **kwargs)
-        except OSError as exc:
-            logging.exception("Falha ao iniciar llama-server.")
+        last_err = ""
+        for mode_label, cmd in attempts:
+            logging.info(
+                "Iniciando llama-server [%s] com %s na porta %d...",
+                mode_label,
+                resolved_target.name,
+                target_port,
+            )
+            proc, log_file, offset, spawn_err = _spawn_llama_attempt(exe, cmd, llama_log_path)
+            if proc is None:
+                last_err = f"Falha ao executar llama-server: {spawn_err}"
+                logging.error("%s", last_err)
+                break
+
+            # Quick early-crash detection so GPU/Vulkan/flag errors trigger CPU-safe retry immediately.
+            crashed = False
+            for _ in range(10):
+                if proc.poll() is not None:
+                    crashed = True
+                    break
+                if _port_open("127.0.0.1", target_port):
+                    break
+                time.sleep(0.25)
+
+            if not crashed:
+                _managed_proc = proc
+                _managed_log = log_file
+                _managed_log_path = llama_log_path
+                _managed_log_offset = offset
+                _managed_model = resolved_target
+                _last_engine_error = ""
+                return True, f"Modelo local {resolved_target.name} iniciado ({mode_label})."
+
             log_file.close()
-            return False, f"Falha ao iniciar llama-server: {exc}"
+            tail = _read_log_tail(llama_log_path, offset)
+            last_err = f"llama-server saiu (código {proc.returncode}) no modo {mode_label}. {tail}".strip()
+            logging.warning("%s", last_err)
 
-        _managed_proc = proc
-        _managed_log = log_file
-        _managed_model = resolved_target
-        return True, f"Iniciando modelo local {resolved_target.name}..."
+        _last_engine_error = last_err or "Não foi possível iniciar o llama-server."
+        return False, _last_engine_error
+
+
+def _wait_for_engine_ready(base_url: str, timeout_s: float = 45.0) -> tuple[bool, str]:
+    deadline = time.time() + timeout_s
+    while time.time() < deadline:
+        proc = _managed_proc
+        if proc is not None and proc.poll() is not None:
+            tail = _read_log_tail(_managed_log_path, _managed_log_offset)
+            msg = f"O motor local encerrou ao carregar o modelo (código {proc.returncode}). {tail}".strip()
+            return False, msg
+        try:
+            with urllib.request.urlopen(f"{base_url}/health", timeout=1.0) as resp:
+                if resp.status == 200:
+                    return True, ""
+        except urllib.error.HTTPError as exc:
+            # 503 means llama-server is alive and still loading the GGUF weights.
+            if exc.code != 503:
+                pass
+        except (urllib.error.URLError, OSError):
+            pass
+        time.sleep(0.5)
+    return False, "Tempo esgotado aguardando o modelo local terminar de carregar."
+
+
+def get_engine_status() -> dict[str, Any]:
+    """Return live status of the local GGUF inference engine for the HUD."""
+    valid, invalid = inspect_gguf_models()
+    base_url = _engine_base_url()
+    ready = False
+    loading = False
+    loaded_model = ""
+    try:
+        with urllib.request.urlopen(f"{base_url}/health", timeout=0.6) as resp:
+            ready = resp.status == 200
+    except urllib.error.HTTPError as exc:
+        loading = exc.code == 503
+    except (urllib.error.URLError, OSError):
+        pass
+
+    if ready:
+        models = _probe_loaded_models(base_url, timeout=0.6) or []
+        if models:
+            loaded_model = models[0]
+    if not loaded_model and _managed_model is not None:
+        loaded_model = _managed_model.stem
+
+    return {
+        "ready": ready,
+        "loading": loading,
+        "model": loaded_model,
+        "model_file": _managed_model.name if _managed_model else "",
+        "error": "" if ready else _last_engine_error,
+        "port": _DEFAULT_LLAMA_PORT,
+        "gguf_count": len(valid),
+        "invalid_files": invalid,
+        "reply_ms": _last_reply_ms,
+    }
 
 
 def _status_frame(event: dict[str, Any]) -> str:
@@ -302,30 +522,89 @@ def _pick_engine() -> tuple[str | None, list[str]]:
     return None, []
 
 
-def parse_sse_line(line: str) -> str | None:
-    """Extract a content delta from a single OpenAI-compatible SSE line."""
+def parse_sse_event(line: str) -> tuple[str | None, str | None]:
+    """Return (content_delta, reasoning_delta) from one OpenAI-compatible SSE line."""
     text = line.strip()
     if not text.startswith("data:"):
-        return None
+        return None, None
     payload = text[5:].strip()
     if not payload or payload == "[DONE]":
-        return None
+        return None, None
     try:
         obj = json.loads(payload)
     except ValueError:
-        return None
+        return None, None
     choices = obj.get("choices") or []
     if not choices:
-        return None
+        return None, None
     delta = choices[0].get("delta") or {}
     content = delta.get("content")
+    reasoning = delta.get("reasoning_content")
     if isinstance(content, str) and content:
-        return content
+        return content, None
+    if isinstance(reasoning, str) and reasoning:
+        return None, reasoning
     message = choices[0].get("message") or {}
     msg_content = message.get("content")
     if isinstance(msg_content, str) and msg_content:
-        return msg_content
-    return None
+        return msg_content, None
+    return None, None
+
+
+def parse_sse_line(line: str) -> str | None:
+    """Extract a content delta from a single OpenAI-compatible SSE line."""
+    content, _ = parse_sse_event(line)
+    return content
+
+
+def _ensure_engine_for_model(model: str) -> tuple[str | None, list[str], str]:
+    """Ensure llama-server is running and ready for the requested GGUF model."""
+    req = (model or "").strip()
+    target_gguf = resolve_gguf_path(req)
+    is_explicit = bool(req) and req.lower() not in _GENERIC_ALIASES
+
+    # If user explicitly picked another GGUF in models/, restart llama-server onto it.
+    if (
+        is_explicit
+        and target_gguf is not None
+        and _managed_model is not None
+        and target_gguf.resolve() != _managed_model.resolve()
+    ):
+        ok, msg = start_llama_server(target_gguf, force_restart=True)
+        if not ok:
+            return None, [], msg
+        ready, wait_err = _wait_for_engine_ready(_engine_base_url(), timeout_s=45.0)
+        if not ready:
+            return None, [], wait_err
+
+    base_url, loaded_ids = _pick_engine()
+    if base_url is None:
+        if target_gguf is None:
+            valid, invalid = inspect_gguf_models()
+            if invalid:
+                bad = invalid[0]
+                return None, [], f"O arquivo {bad['name']} em models/ parece inválido: {bad['reason']}"
+            if not valid:
+                return (
+                    None,
+                    [],
+                    "Nenhum modelo .gguf válido encontrado na pasta models/. "
+                    "Coloque um arquivo .gguf lá e envie a mensagem novamente.",
+                )
+            target_gguf = valid[0]["path"]
+
+        ok, msg = start_llama_server(target_gguf)
+        if not ok:
+            return None, [], f"Não consegui iniciar o modelo local: {msg}"
+
+        ready, wait_err = _wait_for_engine_ready(_engine_base_url(), timeout_s=45.0)
+        if not ready:
+            return None, [], wait_err
+        base_url, loaded_ids = _pick_engine()
+        if base_url is None:
+            return None, [], "O motor local iniciou, mas não respondeu na porta 11436."
+
+    return base_url, loaded_ids, ""
 
 
 def stream_local_llm(
@@ -335,74 +614,92 @@ def stream_local_llm(
     temperature: float = 0.4,
     max_tokens: int = 512,
 ) -> Iterator[str]:
-    """Stream tokens from local llama-server (or Ollama), starting llama-server on demand."""
-    base_url, loaded_ids = _pick_engine()
+    """Stream tokens from local llama-server (or Ollama), auto-starting/switching models/ GGUFs."""
+    global _last_reply_ms
+    t0 = time.time()
+    base_url, loaded_ids, err = _ensure_engine_for_model(model)
     if base_url is None:
-        gguf = resolve_gguf_path(model)
-        if gguf is not None:
-            ok, msg = start_llama_server(gguf)
-            if ok:
-                yield (
-                    f"Iniciei o motor local com {gguf.name}. "
-                    "O modelo está carregando na memória — aguarde alguns segundos e envie novamente."
-                )
-            else:
-                yield f"Não consegui iniciar o modelo local: {msg}"
-            return
-        yield (
-            "Nenhum modelo .gguf está ativo na pasta models/. "
-            "Coloque um arquivo .gguf em models/ e abra o Bernardo novamente."
-        )
+        yield err
         return
 
     resolved_model = _resolve_model(model, loaded_ids)
+    # Give thinking/reasoning GGUF models enough headroom so they don't stop before the answer.
+    effective_max_tokens = max(int(max_tokens or 512), 768)
     payload = json.dumps(
         {
             "model": resolved_model,
             "messages": messages,
             "temperature": temperature,
-            "max_tokens": max_tokens,
+            "max_tokens": effective_max_tokens,
             "stream": True,
+            "chat_template_kwargs": {"enable_thinking": False},
         }
     ).encode("utf-8")
-    req = urllib.request.Request(
-        f"{base_url}/v1/chat/completions",
-        data=payload,
-        headers={"Content-Type": "application/json", "Accept": "text/event-stream"},
-        method="POST",
-    )
 
-    try:
-        with urllib.request.urlopen(req, timeout=120) as resp:
-            ctype = (resp.headers.get("Content-Type") or "").lower()
-            if "event-stream" in ctype:
-                for raw_line in resp:
-                    delta = parse_sse_line(raw_line.decode("utf-8", errors="replace"))
-                    if delta:
-                        yield delta
-                return
-            data = json.loads(resp.read().decode("utf-8"))
-            content = data["choices"][0]["message"]["content"]
-            if content:
-                yield content
-    except urllib.error.HTTPError as exc:
-        body = ""
+    # Wait briefly if llama-server is returning 503 ("Loading model").
+    for attempt in range(2):
+        req = urllib.request.Request(
+            f"{base_url}/v1/chat/completions",
+            data=payload,
+            headers={"Content-Type": "application/json", "Accept": "text/event-stream"},
+            method="POST",
+        )
         try:
-            body = exc.read().decode("utf-8", errors="replace")
-        except Exception:
-            pass
-        if exc.code == 503 or "loading model" in body.lower():
-            yield "O modelo local ainda está carregando na memória. Aguarde alguns segundos e tente novamente."
+            with urllib.request.urlopen(req, timeout=180) as resp:
+                ctype = (resp.headers.get("Content-Type") or "").lower()
+                if "event-stream" in ctype:
+                    emitted = False
+                    reasoning_buf: list[str] = []
+                    for raw_line in resp:
+                        content, reasoning = parse_sse_event(raw_line.decode("utf-8", errors="replace"))
+                        if content:
+                            if not emitted:
+                                _last_reply_ms = int((time.time() - t0) * 1000)
+                            emitted = True
+                            yield content
+                        elif reasoning:
+                            reasoning_buf.append(reasoning)
+                    if not emitted and reasoning_buf:
+                        fallback = "".join(reasoning_buf).strip()
+                        if fallback:
+                            _last_reply_ms = int((time.time() - t0) * 1000)
+                            yield fallback
+                    elif not emitted:
+                        yield "O modelo não gerou texto nesta resposta. Tente reformular ou escolha outro modelo em models/."
+                    return
+
+                data = json.loads(resp.read().decode("utf-8"))
+                msg_obj = data["choices"][0]["message"]
+                content = msg_obj.get("content") or msg_obj.get("reasoning_content") or ""
+                if content:
+                    _last_reply_ms = int((time.time() - t0) * 1000)
+                    yield content
+                else:
+                    yield "O modelo retornou uma resposta vazia."
+                return
+        except urllib.error.HTTPError as exc:
+            body = ""
+            try:
+                body = exc.read().decode("utf-8", errors="replace")
+            except Exception:
+                pass
+            if (exc.code == 503 or "loading model" in body.lower()) and attempt == 0:
+                ready, wait_err = _wait_for_engine_ready(base_url, timeout_s=45.0)
+                if ready:
+                    continue
+                yield wait_err
+                return
+            yield (
+                f"O motor local retornou erro HTTP {exc.code} ao usar {resolved_model}. "
+                f"Detalhes: {(body[:220] or _read_log_tail(_managed_log_path, _managed_log_offset))}"
+            )
             return
-        yield (
-            f"O motor local retornou erro HTTP {exc.code} ao usar o modelo {resolved_model}. "
-            "Verifique o arquivo llama-server.log em %LOCALAPPDATA%\\Bernardo."
-        )
-    except (urllib.error.URLError, TimeoutError, KeyError, ValueError) as exc:
-        yield (
-            "O motor de IA local não respondeu a tempo. "
-            f"Confirme se o arquivo .gguf em models/ é válido e tente novamente. ({exc})"
-        )
+        except (urllib.error.URLError, TimeoutError, KeyError, ValueError) as exc:
+            yield (
+                "O motor de IA local não respondeu a tempo. "
+                f"Confirme se o arquivo .gguf em models/ é válido. ({exc})"
+            )
+            return
 
 
 def _call_local_llm(

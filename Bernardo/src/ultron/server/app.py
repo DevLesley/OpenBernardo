@@ -25,12 +25,14 @@ _MODELS_DIR = _ROOT / "models"
 _ALLOWED_HOSTS = {"127.0.0.1", "localhost", "::1"}
 _START_TS = time.time()
 
+_API_VERSION = 2
 _LOOK = "orb"
 _VISION_ON = False
 _VISION_AT = 0.0
 _VISION_MINI = False
 _SENTINEL_ON = False
 _LAST_HUD_PING = 0.0
+_HISTORY: list[dict[str, Any]] = []
 
 app = FastAPI(title="Bernardo Local API", version="1.0.0")
 
@@ -65,19 +67,20 @@ def _check_localhost(request: Request) -> None:
 
 
 def _discover_gguf_models() -> list[dict[str, Any]]:
+    valid, _ = ultron_brain.inspect_gguf_models()
     models: list[dict[str, Any]] = []
-    if _MODELS_DIR.exists():
-        for path in sorted(_MODELS_DIR.rglob("*.gguf")):
-            rel = path.relative_to(_MODELS_DIR).as_posix()
-            models.append(
-                {
-                    "id": rel,
-                    "object": "model",
-                    "created": int(path.stat().st_mtime),
-                    "owned_by": "llamacpp",
-                    "size_bytes": path.stat().st_size,
-                }
-            )
+    for entry in valid:
+        models.append(
+            {
+                "id": entry["id"],
+                "object": "model",
+                "created": entry["mtime"],
+                "owned_by": "llamacpp",
+                "size_bytes": entry["size_bytes"],
+                "size_mb": entry["size_mb"],
+                "stem": entry["stem"],
+            }
+        )
     return models
 
 
@@ -113,6 +116,7 @@ def health() -> dict[str, Any]:
     return {
         "status": "ok",
         "service": "bernardo",
+        "api_version": _API_VERSION,
         "platform": platform.system(),
         "uptime_seconds": round(time.time() - _START_TS, 1),
     }
@@ -121,10 +125,13 @@ def health() -> dict[str, Any]:
 @app.get("/v1/info")
 def info() -> dict[str, Any]:
     gguf = _discover_gguf_models()
+    status = ultron_brain.get_engine_status()
     return {
         "name": "Bernardo",
         "version": "1.0.0",
+        "api_version": _API_VERSION,
         "engine": "llamacpp",
+        "model": status.get("model") or (gguf[0]["id"] if gguf else ""),
         "host": "127.0.0.1",
         "port": int(os.environ.get("ULTRON_PORT", "8000")),
         "models_count": len(gguf),
@@ -134,15 +141,34 @@ def info() -> dict[str, Any]:
 
 @app.get("/v1/models")
 def list_models() -> dict[str, Any]:
-    items = _probe_engine_models(
+    loaded_llama = _probe_engine_models(
         os.environ.get("LLAMA_SERVER_URL", "http://127.0.0.1:11436"), "llamacpp"
     )
-    items.extend(_probe_engine_models("http://127.0.0.1:11435", "ollama"))
-    seen = {m["id"] for m in items}
+    loaded_stems = {Path(m["id"]).stem.lower() for m in loaded_llama}
+    loaded_ollama = _probe_engine_models("http://127.0.0.1:11435", "ollama")
+
+    items: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    seen_stems: set[str] = set()
+
     for m in _discover_gguf_models():
-        if m["id"] not in seen:
-            items.append(m)
-            seen.add(m["id"])
+        is_loaded = m["stem"].lower() in loaded_stems
+        items.append({**m, "loaded": is_loaded, "status": "ready" if is_loaded else "available"})
+        seen_ids.add(m["id"])
+        seen_stems.add(m["stem"].lower())
+
+    for m in loaded_llama:
+        stem = Path(m["id"]).stem.lower()
+        if m["id"] not in seen_ids and stem not in seen_stems:
+            items.append({**m, "loaded": True, "status": "ready"})
+            seen_ids.add(m["id"])
+            seen_stems.add(stem)
+
+    for m in loaded_ollama:
+        if m["id"] not in seen_ids:
+            items.append({**m, "loaded": True, "status": "ready"})
+            seen_ids.add(m["id"])
+
     return {"object": "list", "data": items}
 
 
@@ -482,9 +508,111 @@ def ultron_voice_get() -> dict[str, Any]:
     return {"enrolled": False}
 
 
+@app.delete("/v1/ultron/voice")
+def ultron_voice_delete(request: Request) -> dict[str, Any]:
+    _check_localhost(request)
+    return {"ok": True, "enrolled": False}
+
+
 @app.post("/v1/ultron/voice/check")
 def ultron_voice_check() -> dict[str, Any]:
     return {"owner": True, "score": None}
+
+
+@app.post("/v1/ultron/owner")
+def ultron_owner_post(request: Request) -> dict[str, Any]:
+    _check_localhost(request)
+    return {"ok": True}
+
+
+@app.delete("/v1/ultron/owner")
+def ultron_owner_delete(request: Request) -> dict[str, Any]:
+    _check_localhost(request)
+    return {"ok": True}
+
+
+@app.get("/v1/ultron/bugbounty")
+def ultron_bugbounty() -> dict[str, Any]:
+    return {"enabled": False, "active": False, "findings": [], "targets": []}
+
+
+@app.get("/v1/ultron/phone")
+def ultron_phone_get() -> dict[str, Any]:
+    return {"paired": False}
+
+
+@app.post("/v1/ultron/phone")
+def ultron_phone_post(request: Request) -> dict[str, Any]:
+    _check_localhost(request)
+    return {"paired": False, "detail": "Pareamento opcional não configurado neste perfil local."}
+
+
+@app.delete("/v1/ultron/phone")
+def ultron_phone_delete(request: Request) -> dict[str, Any]:
+    _check_localhost(request)
+    return {"ok": True, "paired": False}
+
+
+@app.get("/v1/ultron/history")
+def ultron_history_get(limit: int = 30) -> dict[str, Any]:
+    safe_limit = max(1, min(limit, 400))
+    return {"entries": _HISTORY[-safe_limit:]}
+
+
+class HistoryPostRequest(BaseModel):
+    entries: list[dict[str, Any]] = Field(default_factory=list)
+
+
+@app.post("/v1/ultron/history")
+def ultron_history_post(request: Request, body: HistoryPostRequest) -> dict[str, Any]:
+    _check_localhost(request)
+    seen = {str(e.get("id")) for e in _HISTORY if e.get("id")}
+    for entry in body.entries:
+        eid = str(entry.get("id") or "")
+        if eid and eid in seen:
+            continue
+        _HISTORY.append(entry)
+        if eid:
+            seen.add(eid)
+    if len(_HISTORY) > 400:
+        del _HISTORY[:-400]
+    return {"ok": True, "count": len(_HISTORY)}
+
+
+@app.get("/v1/ultron/stats")
+def ultron_stats() -> dict[str, Any]:
+    cpu = 0.0
+    ram_used = 0.0
+    ram_total = 0.0
+    try:
+        import psutil  # type: ignore[import-not-found]
+
+        cpu = float(psutil.cpu_percent(interval=None))
+        vm = psutil.virtual_memory()
+        ram_used = round(vm.used / (1024**3), 1)
+        ram_total = round(vm.total / (1024**3), 1)
+    except Exception:
+        pass
+    eng = ultron_brain.get_engine_status()
+    return {
+        "cpu": cpu,
+        "ram_used": ram_used,
+        "ram_total": ram_total,
+        "model": eng.get("model") or eng.get("model_file") or "",
+        "reply_ms": eng.get("reply_ms", 0),
+        "uptime_s": int(time.time() - _START_TS),
+        "engine_ready": eng.get("ready", False),
+        "engine_loading": eng.get("loading", False),
+        "engine_error": eng.get("error", ""),
+        "gguf_count": eng.get("gguf_count", 0),
+        "invalid_files": eng.get("invalid_files", []),
+        "actions": pc_control.get_actions(20),
+    }
+
+
+@app.get("/v1/ultron/models/status")
+def ultron_models_status() -> dict[str, Any]:
+    return ultron_brain.get_engine_status()
 
 
 class LoadModelRequest(BaseModel):

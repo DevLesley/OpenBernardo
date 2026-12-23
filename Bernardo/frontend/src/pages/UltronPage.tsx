@@ -62,7 +62,7 @@ type Settings = {
   browserVoice: string; // '' = best British voice available
   kokoroVoice: string;
   rate: number;
-  model: 'ultron-free' | 'qwen3.5:2b';
+  model: string;
   replyStyle: 'short' | 'detailed';
   callMe: string;
   creator: string; // used only on this PC, never sent to the cloud model
@@ -393,6 +393,8 @@ export function UltronPage() {
   // Live machine + brain stats for the System card; CPU history drives its sparkline.
   type Stats = {
     cpu: number; ram_used: number; ram_total: number; model: string; reply_ms: number; uptime_s: number;
+    engine_ready?: boolean; engine_loading?: boolean; engine_error?: string; gguf_count?: number;
+    invalid_files?: { id: string; name: string; reason: string }[];
     gpu?: { name: string; util: number; vram_used: number; vram_total: number };
     test?: { state: string; done: number; total: number; section: string; at: number; end?: number; took?: number;
       checks?: { name: string; ok: boolean; section: string }[] } | null;
@@ -402,6 +404,18 @@ export function UltronPage() {
   };
   const [stats, setStats] = useState<Stats | null>(null);
   const [cpuHist, setCpuHist] = useState<number[]>([]);
+  const [localModels, setLocalModels] = useState<{ id: string; owned_by?: string; size_mb?: number; loaded?: boolean }[]>([]);
+  useEffect(() => {
+    const loadModels = () =>
+      fetch(hub() + '/v1/models', { headers: authHeaders() })
+        .then((r) => (r.ok ? r.json() : null))
+        .then((d) => {
+          if (Array.isArray(d?.data)) setLocalModels(d.data);
+        })
+        .catch(() => undefined);
+    loadModels();
+    if (showSettings) loadModels();
+  }, [showSettings]);
   useEffect(() => {
     const load = () =>
       fetch(hub() + '/v1/ultron/stats', { headers: authHeaders() })
@@ -892,7 +906,7 @@ export function UltronPage() {
           [[`${link.cloudBase.replace(/\/+$/, '')}/chat/completions`, { ...body, model: link.cloudModel }, { Authorization: `Bearer ${link.cloudKey}` }]]
         : onPhone()
           ? [[`${hub()}/v1/chat/completions`, { ...body, model: LOCAL_MODEL }, authHeaders()]] // /omni is the PC's dev proxy only
-          : s.model === LOCAL_MODEL
+          : s.model !== 'ultron-free'
           ? [['/v1/chat/completions', body, authHeaders()]]
           : [
               // reasoning_effort none: Nemotron otherwise "thinks" silently first
@@ -1134,7 +1148,20 @@ export function UltronPage() {
     } catch (e) {
       setHeardLive('');
       orbBeat('errorAt');
-      say({ role: 'system', text: `Não entendi: ${(e as Error).message}` });
+      const msg = (e as Error)?.message || String(e);
+      if (/method not allowed|405/i.test(msg)) {
+        say({
+          role: 'system',
+          text: 'O servidor local está desatualizado (405 em /v1/speech/transcribe). Feche o Bernardo e abra Start Bernardo.cmd novamente.',
+        });
+      } else if (/503|whisper|não está disponível/i.test(msg)) {
+        say({
+          role: 'system',
+          text: 'Whisper local não está disponível offline agora. Você pode digitar no chat ou escolher "Navegador" em Reconhecimento de voz (quando houver internet).',
+        });
+      } else {
+        say({ role: 'system', text: `Não entendi: ${msg}` });
+      }
       resume();
     }
   }, [go, handleHeard, orbBeat, resume, say, stopRecorder]);
@@ -1613,7 +1640,19 @@ export function UltronPage() {
           )}
           <dl>
             <dt>Modelo</dt>
-            <dd title={stats?.model}>{stats?.model ? stats.model.split('/').pop() : settings.model === 'ultron-free' ? 'Nuvem · fallback local' : 'Local / Offline'}</dd>
+            <dd title={stats?.engine_error || stats?.model}>
+              {stats?.engine_loading
+                ? 'Carregando modelo…'
+                : stats?.engine_error
+                  ? `Erro no modelo`
+                  : stats?.model
+                    ? stats.model.split('/').pop()
+                    : settings.model === 'ultron-free'
+                      ? 'Nuvem · fallback local'
+                      : stats && stats.gguf_count === 0
+                        ? 'Sem .gguf em models/'
+                        : 'Local / Offline'}
+            </dd>
             {stats?.gpu && <><dt>Vídeo</dt><dd>{stats.gpu.name}</dd></>}
             <dt>Velocidade</dt>
             <dd>{!stats ? 'conectando…' : stats.reply_ms ? `${(stats.reply_ms / 1000).toFixed(1)} s até a 1ª palavra` : 'sem resposta ainda'}</dd>
@@ -1877,8 +1916,32 @@ export function UltronPage() {
 
             <label>
               Cérebro
-              <select value={settings.model} onChange={(e) => update({ model: e.target.value as Settings['model'] })}>
-                <option value="qwen3.5:2b">Local / Offline (modelo em models/)</option>
+              <select
+                value={settings.model}
+                onChange={(e) => {
+                  const next = e.target.value;
+                  update({ model: next });
+                  if (next !== 'ultron-free' && next !== LOCAL_MODEL && isSynced()) {
+                    void fetch(hub() + '/v1/ultron/models/load', {
+                      method: 'POST',
+                      headers: authHeaders({ 'Content-Type': 'application/json' }),
+                      body: JSON.stringify({ model: next }),
+                    })
+                      .then((r) => (r.ok ? r.json() : r.json().catch(() => null)))
+                      .then((d) => {
+                        if (d?.message) say({ role: 'system', text: d.message });
+                        else if (d?.detail) say({ role: 'system', text: `Erro ao carregar modelo: ${d.detail}` });
+                      })
+                      .catch(() => undefined);
+                  }
+                }}
+              >
+                <option value="qwen3.5:2b">Local / Offline automático (pasta models/)</option>
+                {localModels.map((m) => (
+                  <option key={m.id} value={m.id}>
+                    {m.loaded ? '● ' : ''}{m.id}{m.size_mb ? ` (${m.size_mb} MB)` : ''}
+                  </option>
+                ))}
                 <option value="ultron-free">Nuvem primeiro (requer internet, fallback local)</option>
               </select>
             </label>
