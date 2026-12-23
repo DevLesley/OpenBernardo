@@ -382,7 +382,7 @@ try {
   if ($Launch) {
     try {
       $curHealth = Invoke-RestMethod -Uri 'http://127.0.0.1:8000/health' -TimeoutSec 1
-      if ($curHealth.service -eq 'bernardo' -and [int]($curHealth.api_version) -ge 7) {
+      if ($curHealth.service -eq 'bernardo' -and [int]($curHealth.api_version) -ge 8) {
         $reuseCurrent = $true
       } elseif ($curHealth.service -eq 'bernardo') {
         Say 'Encerrando instancia antiga do Bernardo para aplicar atualizacoes...' 'Yellow'

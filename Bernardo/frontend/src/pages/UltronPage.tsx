@@ -281,12 +281,17 @@ async function ultronSpeech(
 }
 
 function pickBrowserVoice(name: string): SpeechSynthesisVoice | undefined {
-  const voices = speechSynthesis.getVoices().filter((v) => /^pt/i.test(v.lang));
+  const all = speechSynthesis.getVoices();
+  if (name) {
+    const exact = all.find((v) => v.name === name || v.voiceURI === name);
+    if (exact) return exact;
+  }
+  const pt = all.filter((v) => /^pt/i.test(v.lang));
   return (
-    voices.find((v) => v.name === name) ||
-    voices.find((v) => /pt[-_]BR/i.test(v.lang) && /Natural/i.test(v.name)) ||
-    voices.find((v) => /pt[-_]BR/i.test(v.lang)) ||
-    voices[0]
+    pt.find((v) => /pt[-_]BR/i.test(v.lang) && /Natural/i.test(v.name)) ||
+    pt.find((v) => /pt[-_]BR/i.test(v.lang)) ||
+    pt[0] ||
+    all[0]
   );
 }
 
@@ -449,6 +454,7 @@ export function UltronPage() {
   const [voiceEffects, setVoiceEffects] = useState<VoiceEffectOption[]>(VOICE_EFFECTS_FALLBACK);
   const [piperReady, setPiperReady] = useState<boolean>(true);
   const [ptBrInstalled, setPtBrInstalled] = useState<boolean>(true);
+  const [windowsPtBr, setWindowsPtBr] = useState<boolean>(true);
   const [testingVoice, setTestingVoice] = useState(false);
   const [showVoiceStore, setShowVoiceStore] = useState(false);
   const [catalogVoices, setCatalogVoices] = useState<CatalogVoice[]>([]);
@@ -469,6 +475,7 @@ export function UltronPage() {
         if (Array.isArray(d.effects) && d.effects.length) setVoiceEffects(d.effects);
         if (typeof d.piper_ready === 'boolean') setPiperReady(d.piper_ready);
         if (typeof d.pt_br_installed === 'boolean') setPtBrInstalled(d.pt_br_installed);
+        if (typeof d.windows_ptbr === 'boolean') setWindowsPtBr(d.windows_ptbr);
       })
       .catch(() => undefined);
   }, []);
@@ -1000,7 +1007,7 @@ export function UltronPage() {
         const browserName = s.voice.startsWith('browser:') ? s.voice.slice(8) : s.browserVoice;
         const v = hindi ? speechSynthesis.getVoices().find((x) => x.lang === 'hi-IN') : pickBrowserVoice(browserName);
         if (v) u.voice = v;
-        u.lang = hindi ? 'hi-IN' : 'pt-BR'; // vale mesmo antes de a lista de vozes carregar
+        u.lang = hindi ? 'hi-IN' : (v?.lang || s.lang || 'pt-BR');
         u.rate = s.rate;
         u.onend = u.onerror = () => resolve();
         speechSynthesis.speak(u);
@@ -1858,7 +1865,7 @@ export function UltronPage() {
                   return `${settings.voice.slice(8).replace(/^Microsoft /, '')} · Navegador`;
                 }
                 const found = serverVoices.find((v) => v.id === settings.voice);
-                const label = found ? found.label.split(' — ')[0] : settings.voice.replace(/^(piper|kokoro|sapi):/, '');
+                const label = found ? found.label.split(' — ')[0] : settings.voice.replace(/^(piper|kokoro|sapi|winrt):/, '');
                 return `${label} · ${eff}`;
               })()}
             </dd>
@@ -2193,8 +2200,14 @@ export function UltronPage() {
                 )}
                 {voices.filter((v) => /^(pt|en)/i.test(v.lang)).length > 0 && (
                   <optgroup label="Vozes do navegador (sem efeito)">
-                    {voices
+                    {[...voices]
                       .filter((v) => /^(pt|en)/i.test(v.lang))
+                      .sort((a, b) => {
+                        const rank = (lang: string) =>
+                          /^pt[-_]BR$/i.test(lang) ? 0 : /^pt/i.test(lang) ? 1 : /^en[-_]GB$/i.test(lang) ? 2 : 3;
+                        const diff = rank(a.lang) - rank(b.lang);
+                        return diff !== 0 ? diff : a.name.localeCompare(b.name);
+                      })
                       .map((v) => (
                         <option key={`browser:${v.name}`} value={`browser:${v.name}`}>
                           {v.name.replace(/^Microsoft /, '')} · {v.lang}
@@ -2205,23 +2218,9 @@ export function UltronPage() {
               </select>
             </label>
 
-            {!piperReady && (
-              <div className="jv-vstore-warn">
-                <span>Motor Piper não instalado — por isso o Windows pode estar falando em inglês.</span>
-                <button
-                  type="button"
-                  className="jv-reset jv-go"
-                  disabled={installingEngine}
-                  onClick={() => void installPiperEngine()}
-                >
-                  {installingEngine ? 'Instalando…' : 'Instalar Piper portátil'}
-                </button>
-              </div>
-            )}
-
-            {piperReady && !ptBrInstalled && (
+            {!windowsPtBr && !ptBrInstalled && (
               <p className="jv-hint">
-                Nenhuma voz pt-BR do Piper encontrada em <code>voices/</code>. Clique em <b>Buscar mais vozes</b> para baixar Faber, Cadu ou Jeff em português.
+                Nenhuma voz em português do Brasil encontrada ainda. Use <b>Buscar mais vozes</b> para baixar Faber, Cadu ou Jeff, ou ative o pacote de idioma pt-BR no Windows.
               </p>
             )}
 
@@ -2236,6 +2235,7 @@ export function UltronPage() {
                   const sample = 'Sistemas online. Agora estou falando em português do Brasil.';
                   try {
                     if (settings.voice.startsWith('browser:') || !isSynced()) {
+                      if (!onPhone() && typeof speechSynthesis !== 'undefined') speechSynthesis.cancel();
                       await playBrowser(sample, runId);
                     } else {
                       const blob = await ultronSpeech(sample, {
@@ -2304,6 +2304,20 @@ export function UltronPage() {
                     void loadVoiceCatalog({ lang: catalogLang, q: nextQ });
                   }}
                 />
+
+                {!piperReady && (
+                  <div className="jv-vstore-warn">
+                    <span>Para usar vozes neurais da lista abaixo, instale o motor Piper portátil.</span>
+                    <button
+                      type="button"
+                      className="jv-reset jv-go"
+                      disabled={installingEngine}
+                      onClick={() => void installPiperEngine()}
+                    >
+                      {installingEngine ? 'Instalando…' : 'Instalar Piper portátil'}
+                    </button>
+                  </div>
+                )}
 
                 {voiceStoreMsg && <p className="jv-hint">{voiceStoreMsg}</p>}
                 {catalogOnline === false && !voiceStoreMsg && (

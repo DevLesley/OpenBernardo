@@ -26,7 +26,7 @@ _MODELS_DIR = _ROOT / "models"
 _ALLOWED_HOSTS = {"127.0.0.1", "localhost", "::1"}
 _START_TS = time.time()
 
-_API_VERSION = 7
+_API_VERSION = 8
 _LOOK = "orb"
 _VISION_ON = False
 _VISION_AT = 0.0
@@ -317,12 +317,16 @@ def ultron_voices_list() -> dict[str, Any]:
         v.get("backend") == "piper" and "pt" in (v.get("lang") or "").lower()
         for v in voices
     )
+    windows_ptbr = local_voice.has_windows_ptbr_voice()
+    any_ptbr = (pt_br_installed and bool(eng["ready"])) or windows_ptbr
     return {
         "voices": voices,
         "effects": local_voice.VOICE_EFFECTS,
         "piper_ready": bool(eng["ready"]),
         "piper_backend": eng["backend"],
         "pt_br_installed": pt_br_installed,
+        "windows_ptbr": windows_ptbr,
+        "any_ptbr": any_ptbr,
     }
 
 

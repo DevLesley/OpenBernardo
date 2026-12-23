@@ -162,17 +162,111 @@ _piper_model_path: Path | None = None
 _piper_failed = False
 _piper_lock = threading.Lock()
 
-_kokoro_pipeline: Any = None
+_kokoro_pipelines: dict[str, Any] = {}
 _kokoro_failed = False
 _kokoro_lock = threading.Lock()
 
-_sapi_voices_cache: list[dict[str, str]] | None = None
+_win_voices_cache: dict[str, Any] = {"ts": 0.0, "winrt": None, "sapi": None}
 _sapi_cache_lock = threading.Lock()
 
 _whisper_model: Any = None
 _whisper_model_name: str | None = None
 _whisper_failed = False
 _whisper_lock = threading.Lock()
+
+_LIST_WINRT_POWERSHELL = r"""
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Runtime.WindowsRuntime
+[void][Windows.Media.SpeechSynthesis.SpeechSynthesizer, Windows.Media.SpeechSynthesis, ContentType=WindowsRuntime]
+$list = @([Windows.Media.SpeechSynthesis.SpeechSynthesizer]::AllVoices | ForEach-Object {
+  @{
+    id = $_.Id
+    name = $_.DisplayName
+    culture = $_.Language
+    gender = $_.Gender.ToString()
+  }
+})
+if ($list.Count -eq 0) {
+  '[]'
+} else {
+  ConvertTo-Json -InputObject $list -Compress
+}
+"""
+
+_WINRT_TTS_POWERSHELL = r"""
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Runtime.WindowsRuntime
+[void][Windows.Media.SpeechSynthesis.SpeechSynthesizer, Windows.Media.SpeechSynthesis, ContentType=WindowsRuntime]
+[void][Windows.Media.SpeechSynthesis.SpeechSynthesisStream, Windows.Media.SpeechSynthesis, ContentType=WindowsRuntime]
+[void][Windows.Storage.Streams.IRandomAccessStream, Windows.Storage.Streams, ContentType=WindowsRuntime]
+
+$asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
+  $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1'
+})[0]
+
+function Invoke-WinRtAwait($WinRtTask, $ResultType) {
+  $netTask = $asTaskGeneric.MakeGenericMethod($ResultType).Invoke($null, @($WinRtTask))
+  $netTask.GetAwaiter().GetResult()
+}
+
+$text = [System.IO.File]::ReadAllText($env:BERNARDO_TTS_IN, [System.Text.Encoding]::UTF8)
+$synth = New-Object Windows.Media.SpeechSynthesis.SpeechSynthesizer
+try {
+  $voices = [Windows.Media.SpeechSynthesis.SpeechSynthesizer]::AllVoices
+  $pref = $env:BERNARDO_TTS_VOICE
+  $chosen = $null
+  if ($pref) {
+    $chosen = $voices | Where-Object { $_.Id -eq $pref -or $_.DisplayName -eq $pref } | Select-Object -First 1
+    if (-not $chosen) {
+      $chosen = $voices | Where-Object { $_.DisplayName.IndexOf($pref, [System.StringComparison]::OrdinalIgnoreCase) -ge 0 } | Select-Object -First 1
+    }
+    if (-not $chosen) {
+      exit 4
+    }
+  }
+  if (-not $chosen) {
+    $ptBrMale = $voices | Where-Object { $_.Language -eq 'pt-BR' -and $_.Gender.ToString() -eq 'Male' } | Select-Object -First 1
+    $ptMale   = $voices | Where-Object { $_.Language -like 'pt*' -and $_.Gender.ToString() -eq 'Male' } | Select-Object -First 1
+    $ptBrAny  = $voices | Where-Object { $_.Language -eq 'pt-BR' } | Select-Object -First 1
+    $ptAny    = $voices | Where-Object { $_.Language -like 'pt*' } | Select-Object -First 1
+    $chosen = @($ptBrMale, $ptMale, $ptBrAny, $ptAny) | Where-Object { $_ -ne $null } | Select-Object -First 1
+    if (-not $chosen -and $env:BERNARDO_TTS_REQUIRE_PT -eq '1') {
+      exit 3
+    }
+  }
+  if ($chosen) {
+    $synth.Voice = $chosen
+    Write-Output ($chosen.Gender.ToString())
+  } else {
+    Write-Output ($synth.Voice.Gender.ToString())
+  }
+  $sr = 1.0
+  if ($env:BERNARDO_TTS_SPEAKING_RATE) {
+    [void][double]::TryParse(
+      $env:BERNARDO_TTS_SPEAKING_RATE,
+      [System.Globalization.NumberStyles]::Float,
+      [System.Globalization.CultureInfo]::InvariantCulture,
+      [ref]$sr
+    )
+  }
+  try {
+    $synth.Options.SpeakingRate = [Math]::Max(0.5, [Math]::Min(6.0, $sr))
+  } catch {}
+  $op = $synth.SynthesizeTextToStreamAsync($text)
+  $stream = Invoke-WinRtAwait $op ([Windows.Media.SpeechSynthesis.SpeechSynthesisStream])
+  $netStream = [System.IO.WindowsRuntimeStreamExtensions]::AsStreamForRead($stream)
+  $fs = [System.IO.File]::Create($env:BERNARDO_TTS_OUT)
+  try {
+    $netStream.CopyTo($fs)
+  } finally {
+    $fs.Dispose()
+    $netStream.Dispose()
+    $stream.Dispose()
+  }
+} finally {
+  $synth.Dispose()
+}
+"""
 
 _LIST_SAPI_POWERSHELL = r"""
 $ErrorActionPreference = 'Stop'
@@ -186,7 +280,11 @@ try {
       gender = $_.VoiceInfo.Gender.ToString()
     }
   })
-  $list | ConvertTo-Json -Compress
+  if ($list.Count -eq 0) {
+    '[]'
+  } else {
+    ConvertTo-Json -InputObject $list -Compress
+  }
 } finally {
   $synth.Dispose()
 }
@@ -204,7 +302,10 @@ try {
   if ($pref) {
     $chosen = $voices | Where-Object { $_.VoiceInfo.Name -eq $pref } | Select-Object -First 1
     if (-not $chosen) {
-      $chosen = $voices | Where-Object { $_.VoiceInfo.Name -like "*$pref*" } | Select-Object -First 1
+      $chosen = $voices | Where-Object { $_.VoiceInfo.Name.IndexOf($pref, [System.StringComparison]::OrdinalIgnoreCase) -ge 0 } | Select-Object -First 1
+    }
+    if (-not $chosen) {
+      exit 4
     }
   }
   if (-not $chosen) {
@@ -213,6 +314,9 @@ try {
     $ptBrAny  = $voices | Where-Object { $_.VoiceInfo.Culture.Name -eq 'pt-BR' } | Select-Object -First 1
     $ptAny    = $voices | Where-Object { $_.VoiceInfo.Culture.Name -like 'pt*' } | Select-Object -First 1
     $chosen = @($ptBrMale, $ptMale, $ptBrAny, $ptAny) | Where-Object { $_ -ne $null } | Select-Object -First 1
+    if (-not $chosen -and $env:BERNARDO_TTS_REQUIRE_PT -eq '1') {
+      exit 3
+    }
   }
   if ($chosen) {
     $synth.SelectVoice($chosen.VoiceInfo.Name)
@@ -283,7 +387,11 @@ def _list_piper_models() -> list[Path]:
     return valid
 
 
-def find_piper_voice_model(preferred_stem: str | None = None) -> Path | None:
+def find_piper_voice_model(
+    preferred_stem: str | None = None,
+    *,
+    pt_only: bool = False,
+) -> Path | None:
     """Find a specific or best local offline Piper .onnx voice in Bernardo/voices/."""
     valid = _list_piper_models()
     if not valid:
@@ -293,67 +401,113 @@ def find_piper_voice_model(preferred_stem: str | None = None) -> Path | None:
         for p in valid:
             if p.stem.lower() == target or p.name.lower() == target:
                 return p
+        return None
     for pref in _PREFERRED_PIPER_VOICES:
         for p in valid:
             if pref.lower() in p.stem.lower():
                 return p
     for p in valid:
-        if "pt_br" in p.stem.lower() or "pt-br" in p.stem.lower():
+        low = p.stem.lower()
+        if "pt_br" in low or "pt-br" in low or low.startswith(("pt_", "pt-")):
             return p
+    if pt_only:
+        return None
     return valid[0]
 
 
-def _list_sapi_voices() -> list[dict[str, str]]:
-    global _sapi_voices_cache
+def _run_powershell_voice_list(script: str, *, backend: str, id_prefix: str, label_tag: str) -> list[dict[str, str]]:
+    try:
+        proc = subprocess.run(
+            [
+                "powershell.exe",
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-Command",
+                script,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            shell=False,
+            creationflags=_CREATE_NO_WINDOW,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            data = json.loads(proc.stdout.strip())
+            if isinstance(data, dict):
+                data = [data]
+            if not isinstance(data, list):
+                return []
+            out: list[dict[str, str]] = []
+            seen_names: set[str] = set()
+            for item in data:
+                if not isinstance(item, dict):
+                    continue
+                name = str(item.get("name") or "").strip()
+                if not name:
+                    continue
+                culture = str(item.get("culture") or "")
+                gender = str(item.get("gender") or "")
+                dedupe_key = f"{name.lower()}|{culture.lower()}"
+                if dedupe_key in seen_names:
+                    continue
+                seen_names.add(dedupe_key)
+                short = name.replace("Microsoft ", "").replace(" Desktop", "")
+                lang_note = culture or "?"
+                gender_pt = "Masc." if gender.lower() == "male" else ("Fem." if gender.lower() == "female" else gender)
+                out.append(
+                    {
+                        "id": f"{id_prefix}:{name}",
+                        "label": f"{short} · {label_tag} ({lang_note}{', ' + gender_pt if gender_pt else ''})",
+                        "backend": backend,
+                        "lang": culture,
+                        "gender": gender,
+                    }
+                )
+            return out
+    except Exception as exc:
+        logging.warning("Falha ao listar vozes %s: %s", label_tag, exc)
+    return []
+
+
+def _list_windows_voices() -> tuple[list[dict[str, str]], list[dict[str, str]]]:
     if not _IS_WINDOWS:
-        return []
+        return [], []
+    now = time.time()
     with _sapi_cache_lock:
-        if _sapi_voices_cache is not None:
-            return _sapi_voices_cache
-        try:
-            proc = subprocess.run(
-                [
-                    "powershell.exe",
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-ExecutionPolicy",
-                    "Bypass",
-                    "-Command",
-                    _LIST_SAPI_POWERSHELL,
-                ],
-                capture_output=True,
-                text=True,
-                timeout=8,
-                shell=False,
-                creationflags=_CREATE_NO_WINDOW,
-            )
-            if proc.returncode == 0 and proc.stdout.strip():
-                data = json.loads(proc.stdout.strip())
-                if isinstance(data, dict):
-                    data = [data]
-                out = []
-                for item in data:
-                    name = str(item.get("name") or "").strip()
-                    if not name:
-                        continue
-                    culture = str(item.get("culture") or "")
-                    gender = str(item.get("gender") or "")
-                    short = name.replace("Microsoft ", "").replace(" Desktop", "")
-                    out.append(
-                        {
-                            "id": f"sapi:{name}",
-                            "label": f"{short} · Windows ({culture}, {gender})",
-                            "backend": "sapi5",
-                            "lang": culture,
-                            "gender": gender,
-                        }
-                    )
-                _sapi_voices_cache = out
-                return out
-        except Exception as exc:
-            logging.warning("Falha ao listar vozes SAPI5: %s", exc)
-        _sapi_voices_cache = []
-        return []
+        if (
+            _win_voices_cache["winrt"] is not None
+            and _win_voices_cache["sapi"] is not None
+            and (now - float(_win_voices_cache["ts"])) < 60.0
+        ):
+            return _win_voices_cache["winrt"], _win_voices_cache["sapi"]
+        winrt = _run_powershell_voice_list(
+            _LIST_WINRT_POWERSHELL,
+            backend="winrt",
+            id_prefix="winrt",
+            label_tag="Windows",
+        )
+        sapi = _run_powershell_voice_list(
+            _LIST_SAPI_POWERSHELL,
+            backend="sapi5",
+            id_prefix="sapi",
+            label_tag="Windows SAPI",
+        )
+        _win_voices_cache["ts"] = now
+        _win_voices_cache["winrt"] = winrt
+        _win_voices_cache["sapi"] = sapi
+        return winrt, sapi
+
+
+def _list_sapi_voices() -> list[dict[str, str]]:
+    _, sapi = _list_windows_voices()
+    return sapi
+
+
+def has_windows_ptbr_voice() -> bool:
+    winrt, sapi = _list_windows_voices()
+    return any("pt" in (v.get("lang") or "").lower() for v in (*winrt, *sapi))
 
 
 def _find_piper_binary() -> Path | None:
@@ -410,15 +564,19 @@ def _guess_gender(name: str) -> str:
 
 
 def list_available_voices() -> list[dict[str, str]]:
-    """Return every selectable offline voice installed on this machine."""
+    """Return every selectable offline voice installed on this machine, pt-BR first."""
     voices: list[dict[str, str]] = []
     for p in _list_piper_models():
         low = p.stem.lower()
-        lang = "pt-BR" if "pt_br" in low or "pt-br" in low else ("pt-PT" if "pt_pt" in low or "pt-pt" in low else ("en-GB" if "en_gb" in low else ("en-US" if "en_us" in low else "")))
+        lang = (
+            "pt-BR"
+            if "pt_br" in low or "pt-br" in low
+            else ("pt-PT" if "pt_pt" in low or "pt-pt" in low else ("en-GB" if "en_gb" in low else ("en-US" if "en_us" in low else "")))
+        )
         voices.append(
             {
                 "id": f"piper:{p.stem}",
-                "label": f"{p.stem} · Piper offline" + (" (pt-BR)" if lang == "pt-BR" else ""),
+                "label": f"{p.stem} · Piper offline" + (f" ({lang})" if lang else ""),
                 "backend": "piper",
                 "lang": lang,
                 "gender": _guess_gender(p.stem),
@@ -446,7 +604,26 @@ def list_available_voices() -> list[dict[str, str]]:
     except ImportError:
         pass
 
-    voices.extend(_list_sapi_voices())
+    winrt_voices, sapi_voices = _list_windows_voices()
+    voices.extend(winrt_voices)
+    voices.extend(sapi_voices)
+
+    def _voice_sort_key(v: dict[str, str]) -> tuple[int, int, int, str]:
+        lang = (v.get("lang") or "").lower().replace("_", "-")
+        lang_rank = (
+            0 if lang == "pt-br"
+            else 1 if lang.startswith("pt")
+            else 2 if lang == "en-gb"
+            else 3 if lang.startswith("en")
+            else 4
+        )
+        backend_order = {"piper": 0, "winrt": 1, "kokoro": 2, "sapi5": 3}
+        backend_rank = backend_order.get(v.get("backend") or "", 9)
+        g = (v.get("gender") or "").lower()
+        gender_rank = 0 if g == "male" else (1 if g != "female" else 2)
+        return (lang_rank, backend_rank, gender_rank, (v.get("label") or "").lower())
+
+    voices.sort(key=_voice_sort_key)
     return voices
 
 
@@ -675,9 +852,11 @@ def _try_piper(
     text: str,
     speed: float,
     preferred_stem: str | None = None,
+    *,
+    pt_only: bool = False,
 ) -> tuple[bytes, str] | None:
     global _piper_voice, _piper_model_path, _piper_failed
-    model_path = find_piper_voice_model(preferred_stem)
+    model_path = find_piper_voice_model(preferred_stem, pt_only=pt_only)
     if model_path is None:
         return None
 
@@ -1068,7 +1247,7 @@ def delete_installed_voice(voice_id: str) -> dict[str, Any]:
 
 
 def _try_kokoro(text: str, voice_id: str | None, speed: float) -> tuple[bytes, str] | None:
-    global _kokoro_pipeline, _kokoro_failed
+    global _kokoro_failed
     if _kokoro_failed:
         return None
     with _kokoro_lock:
@@ -1076,14 +1255,17 @@ def _try_kokoro(text: str, voice_id: str | None, speed: float) -> tuple[bytes, s
             return None
         try:
             import numpy as np  # type: ignore[import-not-found]
-            if _kokoro_pipeline is None:
-                from kokoro import KPipeline  # type: ignore[import-not-found]
-                _kokoro_pipeline = KPipeline(lang_code="p")
             raw_voice = (voice_id or "").strip()
             voice = raw_voice if raw_voice.startswith(("pm_", "pf_", "bm_", "bf_", "am_", "af_")) else "pm_alex"
+            lang_code = "b" if voice.startswith(("bm_", "bf_")) else ("a" if voice.startswith(("am_", "af_")) else "p")
+            pipeline = _kokoro_pipelines.get(lang_code)
+            if pipeline is None:
+                from kokoro import KPipeline  # type: ignore[import-not-found]
+                pipeline = KPipeline(lang_code=lang_code)
+                _kokoro_pipelines[lang_code] = pipeline
             gender = "Female" if ("f_" in voice[:3]) else "Male"
             chunks = []
-            for _, _, audio in _kokoro_pipeline(text, voice=voice, speed=speed):
+            for _, _, audio in pipeline(text, voice=voice, speed=speed):
                 if audio is not None and len(audio) > 0:
                     chunks.append(np.asarray(audio, dtype=np.float32))
             if not chunks:
@@ -1097,14 +1279,18 @@ def _try_kokoro(text: str, voice_id: str | None, speed: float) -> tuple[bytes, s
             return None
 
 
-def _synthesize_sapi5(
+def _run_windows_ps_tts(
+    script: str,
     text: str,
     *,
-    rate: int = 0,
     voice_hint: str = "",
+    rate: int = 0,
+    speaking_rate: float = 1.0,
+    require_pt: bool = False,
+    label: str = "Windows TTS",
 ) -> tuple[bytes, str]:
     if not _IS_WINDOWS:
-        raise RuntimeError("TTS local (SAPI5) disponível apenas no Windows.")
+        raise RuntimeError(f"TTS local ({label}) disponível apenas no Windows.")
 
     in_path: Path | None = None
     out_path: Path | None = None
@@ -1122,7 +1308,9 @@ def _synthesize_sapi5(
         env["BERNARDO_TTS_IN"] = str(in_path)
         env["BERNARDO_TTS_OUT"] = str(out_path)
         env["BERNARDO_TTS_RATE"] = str(max(-10, min(10, int(rate))))
+        env["BERNARDO_TTS_SPEAKING_RATE"] = f"{max(0.5, min(2.0, float(speaking_rate))):.2f}"
         env["BERNARDO_TTS_VOICE"] = voice_hint
+        env["BERNARDO_TTS_REQUIRE_PT"] = "1" if require_pt else "0"
 
         proc = subprocess.run(
             [
@@ -1132,7 +1320,7 @@ def _synthesize_sapi5(
                 "-ExecutionPolicy",
                 "Bypass",
                 "-Command",
-                _TTS_POWERSHELL_SCRIPT,
+                script,
             ],
             env=env,
             capture_output=True,
@@ -1142,12 +1330,12 @@ def _synthesize_sapi5(
             creationflags=_CREATE_NO_WINDOW,
         )
         if proc.returncode != 0:
-            detail = (proc.stderr or proc.stdout or "").strip()
-            raise RuntimeError(f"SAPI5 falhou: {detail[:240]}")
+            detail = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
+            raise RuntimeError(f"{label} falhou ({proc.returncode}): {detail[:240]}")
 
         wav_bytes = out_path.read_bytes()
         if len(wav_bytes) < 64:
-            raise RuntimeError("SAPI5 gerou um arquivo de áudio vazio.")
+            raise RuntimeError(f"{label} gerou um arquivo de áudio vazio.")
         gender = (proc.stdout.strip().splitlines() or ["Unknown"])[-1].strip()
         return wav_bytes, gender
     finally:
@@ -1157,6 +1345,40 @@ def _synthesize_sapi5(
                     p.unlink(missing_ok=True)
                 except OSError:
                     pass
+
+
+def _synthesize_winrt(
+    text: str,
+    *,
+    speed: float = 1.0,
+    voice_hint: str = "",
+    require_pt: bool = False,
+) -> tuple[bytes, str]:
+    return _run_windows_ps_tts(
+        _WINRT_TTS_POWERSHELL,
+        text,
+        voice_hint=voice_hint,
+        speaking_rate=speed,
+        require_pt=require_pt,
+        label="Windows OneCore",
+    )
+
+
+def _synthesize_sapi5(
+    text: str,
+    *,
+    rate: int = 0,
+    voice_hint: str = "",
+    require_pt: bool = False,
+) -> tuple[bytes, str]:
+    return _run_windows_ps_tts(
+        _TTS_POWERSHELL_SCRIPT,
+        text,
+        voice_hint=voice_hint,
+        rate=rate,
+        require_pt=require_pt,
+        label="SAPI5",
+    )
 
 
 def _speed_to_sapi_rate(speed: float, fx_id: str) -> int:
@@ -1188,6 +1410,33 @@ def _try_optional_online_edge_tts(text: str) -> bytes | None:
         return None
 
 
+def _try_windows_ptbr(cleaned: str, *, speed: float, rate: int) -> tuple[bytes, str] | None:
+    if not _IS_WINDOWS:
+        return None
+    try:
+        return _synthesize_winrt(cleaned, speed=speed, require_pt=True)
+    except Exception as exc:
+        logging.debug("WinRT pt-BR indisponível (%s); tentando SAPI5 pt-BR.", exc)
+    try:
+        return _synthesize_sapi5(cleaned, rate=rate, require_pt=True)
+    except Exception as exc:
+        logging.debug("SAPI5 pt-BR indisponível (%s).", exc)
+    return None
+
+
+def _windows_fallback(cleaned: str, *, speed: float, rate: int, voice_hint: str = "") -> tuple[bytes, str]:
+    last_err: Exception | None = None
+    try:
+        return _synthesize_winrt(cleaned, speed=speed, voice_hint=voice_hint, require_pt=False)
+    except Exception as exc:
+        last_err = exc
+        logging.debug("WinRT fallback falhou (%s); tentando SAPI5.", exc)
+    try:
+        return _synthesize_sapi5(cleaned, rate=rate, voice_hint=voice_hint, require_pt=False)
+    except Exception as exc:
+        raise exc from last_err
+
+
 def synthesize(
     text: str,
     *,
@@ -1209,47 +1458,105 @@ def synthesize(
     if raw_vid.lower() in {"auto", "default"}:
         raw_vid = ""
 
-    # Respect explicit voice selection prefixes ("piper:", "kokoro:", "sapi:").
+    rate = _speed_to_sapi_rate(speed, fx_id)
+
+    # 1. Explicit voice selection prefixes ("piper:", "winrt:", "sapi:", "kokoro:").
     if raw_vid.startswith("piper:"):
         stem = raw_vid[6:].strip()
         piper_res = _try_piper(cleaned, speed=speed, preferred_stem=stem)
         if piper_res is not None:
             wav_bytes, gender = piper_res
             return apply_voice_effect(wav_bytes, effect=fx_id, gender=gender), "audio/wav"
+        logging.warning("Voz Piper selecionada '%s' indisponível; usando pt-BR local de reserva.", stem)
+        pt_win = _try_windows_ptbr(cleaned, speed=speed, rate=rate)
+        if pt_win is not None:
+            wav_bytes, gender = pt_win
+            return apply_voice_effect(wav_bytes, effect=fx_id, gender=gender), "audio/wav"
+        wav_bytes, gender = _windows_fallback(cleaned, speed=speed, rate=rate)
+        return apply_voice_effect(wav_bytes, effect=fx_id, gender=gender), "audio/wav"
 
-    elif raw_vid.startswith("kokoro:"):
+    if raw_vid.startswith("winrt:"):
+        wname = raw_vid[6:].strip()
+        try:
+            wav_bytes, gender = _synthesize_winrt(cleaned, speed=speed, voice_hint=wname)
+            return apply_voice_effect(wav_bytes, effect=fx_id, gender=gender), "audio/wav"
+        except Exception as exc:
+            logging.warning("WinRT '%s' falhou (%s); tentando SAPI5.", wname, exc)
+            wav_bytes, gender = _windows_fallback(cleaned, speed=speed, rate=rate, voice_hint=wname)
+            return apply_voice_effect(wav_bytes, effect=fx_id, gender=gender), "audio/wav"
+
+    if raw_vid.startswith("sapi:"):
+        sname = raw_vid[5:].strip()
+        try:
+            wav_bytes, gender = _synthesize_sapi5(cleaned, rate=rate, voice_hint=sname)
+            return apply_voice_effect(wav_bytes, effect=fx_id, gender=gender), "audio/wav"
+        except Exception as exc:
+            logging.warning("SAPI5 '%s' falhou (%s); tentando WinRT.", sname, exc)
+            wav_bytes, gender = _synthesize_winrt(cleaned, speed=speed, voice_hint=sname)
+            return apply_voice_effect(wav_bytes, effect=fx_id, gender=gender), "audio/wav"
+
+    if raw_vid.startswith("kokoro:"):
         kid = raw_vid[7:].strip()
         kokoro_res = _try_kokoro(cleaned, voice_id=kid, speed=speed)
         if kokoro_res is not None:
             wav_bytes, gender = kokoro_res
             return apply_voice_effect(wav_bytes, effect=fx_id, gender=gender), "audio/wav"
-
-    elif raw_vid.startswith("sapi:"):
-        sname = raw_vid[5:].strip()
-        rate = _speed_to_sapi_rate(speed, fx_id)
-        wav_bytes, gender = _synthesize_sapi5(cleaned, rate=rate, voice_hint=sname)
+        pt_win = _try_windows_ptbr(cleaned, speed=speed, rate=rate)
+        if pt_win is not None:
+            wav_bytes, gender = pt_win
+            return apply_voice_effect(wav_bytes, effect=fx_id, gender=gender), "audio/wav"
+        wav_bytes, gender = _windows_fallback(cleaned, speed=speed, rate=rate)
         return apply_voice_effect(wav_bytes, effect=fx_id, gender=gender), "audio/wav"
 
-    # Automatic best-available offline voice order.
+    # Unprefixed explicit voice hint (e.g. "Daniel" or "Faber"): match across engines before Auto.
+    if raw_vid:
+        if raw_vid.startswith(("bm_", "bf_", "am_", "af_", "pm_", "pf_")):
+            kokoro_res = _try_kokoro(cleaned, voice_id=raw_vid, speed=speed)
+            if kokoro_res is not None:
+                wav_bytes, gender = kokoro_res
+                return apply_voice_effect(wav_bytes, effect=fx_id, gender=gender), "audio/wav"
+        piper_exact = _try_piper(cleaned, speed=speed, preferred_stem=raw_vid)
+        if piper_exact is not None:
+            wav_bytes, gender = piper_exact
+            return apply_voice_effect(wav_bytes, effect=fx_id, gender=gender), "audio/wav"
+        if _IS_WINDOWS:
+            try:
+                wav_bytes, gender = _synthesize_winrt(cleaned, speed=speed, voice_hint=raw_vid)
+                return apply_voice_effect(wav_bytes, effect=fx_id, gender=gender), "audio/wav"
+            except Exception:
+                try:
+                    wav_bytes, gender = _synthesize_sapi5(cleaned, rate=rate, voice_hint=raw_vid)
+                    return apply_voice_effect(wav_bytes, effect=fx_id, gender=gender), "audio/wav"
+                except Exception:
+                    pass
+
+    # 2. Automatic best-available offline voice order (strictly pt-BR first!).
     online_mp3 = _try_optional_online_edge_tts(cleaned)
     if online_mp3:
         return online_mp3, "audio/mpeg"
 
-    piper_res = _try_piper(cleaned, speed=speed)
-    if piper_res is not None:
-        wav_bytes, gender = piper_res
+    piper_pt = _try_piper(cleaned, speed=speed, pt_only=True)
+    if piper_pt is not None:
+        wav_bytes, gender = piper_pt
         return apply_voice_effect(wav_bytes, effect=fx_id, gender=gender), "audio/wav"
 
-    kokoro_res = _try_kokoro(cleaned, voice_id=raw_vid or None, speed=speed)
-    if kokoro_res is not None:
-        wav_bytes, gender = kokoro_res
+    win_pt = _try_windows_ptbr(cleaned, speed=speed, rate=rate)
+    if win_pt is not None:
+        wav_bytes, gender = win_pt
         return apply_voice_effect(wav_bytes, effect=fx_id, gender=gender), "audio/wav"
 
-    rate = _speed_to_sapi_rate(speed, fx_id)
-    voice_hint = ""
-    if raw_vid and not raw_vid.startswith(("bm_", "bf_", "am_", "af_", "pm_", "pf_")):
-        voice_hint = raw_vid
-    wav_bytes, gender = _synthesize_sapi5(cleaned, rate=rate, voice_hint=voice_hint)
+    kokoro_pt = _try_kokoro(cleaned, voice_id="pm_alex", speed=speed)
+    if kokoro_pt is not None:
+        wav_bytes, gender = kokoro_pt
+        return apply_voice_effect(wav_bytes, effect=fx_id, gender=gender), "audio/wav"
+
+    # Non-pt fallback only when no Portuguese voice exists anywhere on this machine.
+    piper_any = _try_piper(cleaned, speed=speed, pt_only=False)
+    if piper_any is not None:
+        wav_bytes, gender = piper_any
+        return apply_voice_effect(wav_bytes, effect=fx_id, gender=gender), "audio/wav"
+
+    wav_bytes, gender = _windows_fallback(cleaned, speed=speed, rate=rate)
     return apply_voice_effect(wav_bytes, effect=fx_id, gender=gender), "audio/wav"
 
 
@@ -1353,8 +1660,8 @@ def transcribe(
 
 
 def tts_health() -> dict[str, Any]:
-    piper_model = find_piper_voice_model()
-    if piper_model is not None:
+    piper_model = find_piper_voice_model(pt_only=True)
+    if piper_model is not None and piper_engine_status()["ready"]:
         return {
             "available": True,
             "backend": "piper+jarvis-fx",
@@ -1362,10 +1669,20 @@ def tts_health() -> dict[str, Any]:
             "speed": 1.05,
         }
     if _IS_WINDOWS:
+        winrt, _ = _list_windows_voices()
+        pt_win = next((v for v in winrt if "pt" in (v.get("lang") or "").lower()), None)
         return {
             "available": True,
-            "backend": "sapi5+jarvis-fx" if _kokoro_pipeline is None else "kokoro+jarvis-fx",
-            "voice_id": "",
+            "backend": "winrt+jarvis-fx" if pt_win else "windows+jarvis-fx",
+            "voice_id": pt_win["id"] if pt_win else "",
+            "speed": 1.05,
+        }
+    piper_any = find_piper_voice_model(pt_only=False)
+    if piper_any is not None and piper_engine_status()["ready"]:
+        return {
+            "available": True,
+            "backend": "piper+jarvis-fx",
+            "voice_id": f"piper:{piper_any.stem}",
             "speed": 1.05,
         }
     try:
