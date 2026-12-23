@@ -469,14 +469,27 @@ if _STATIC_DIR.exists():
     if assets_dir.exists():
         app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="assets")
 
-    @app.get("/{full_path:path}")
-    def serve_spa(full_path: str) -> Any:
-        if full_path.startswith(("v1/", "api/")):
-            raise HTTPException(status_code=404, detail="Not found")
+
+@app.get("/")
+def serve_root() -> Any:
+    index = _STATIC_DIR / "index.html"
+    if index.is_file():
+        return FileResponse(str(index))
+    return JSONResponse(
+        status_code=503,
+        content={"error": "Interface ainda não compilada. Execute npm run build em Bernardo/frontend."},
+    )
+
+
+@app.get("/{full_path:path}")
+def serve_spa(full_path: str) -> Any:
+    if full_path.startswith(("v1/", "api/")):
+        raise HTTPException(status_code=404, detail="Not found")
+    if _STATIC_DIR.exists():
         candidate = (_STATIC_DIR / full_path).resolve()
         if str(candidate).startswith(str(_STATIC_DIR.resolve())) and candidate.is_file():
             return FileResponse(str(candidate))
         index = _STATIC_DIR / "index.html"
         if index.is_file():
             return FileResponse(str(index))
-        raise HTTPException(status_code=404, detail="Frontend não compilado.")
+    raise HTTPException(status_code=404, detail="Frontend não compilado.")

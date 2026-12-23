@@ -326,10 +326,26 @@ try {
   if($Launch){
     $env:PYTHONPATH = Join-Path $Root 'src'
     $launcher = if (Test-Path $pythonw) { $pythonw } else { $venvPython }
+    Say 'Iniciando servidor local do Bernardo...'
     # Start-Process herda o ambiente; funciona com nomes de usuario acentuados.
-    Start-Process -FilePath $launcher -ArgumentList '-m','ultron.ultron_desktop','--open' -WorkingDirectory $Root
+    $proc = Start-Process -FilePath $launcher -ArgumentList '-m','ultron.ultron_desktop','--open' -WorkingDirectory $Root -PassThru
+    $ready = $false
+    for ($i = 0; $i -lt 40; $i++) {
+      try {
+        $resp = Invoke-WebRequest -Uri 'http://127.0.0.1:8000/health' -UseBasicParsing -TimeoutSec 1
+        if ($resp.StatusCode -eq 200) { $ready = $true; break }
+      } catch {}
+      if ($proc.HasExited -and $proc.ExitCode -ne 0) { break }
+      [System.Windows.Forms.Application]::DoEvents()
+      Start-Sleep -Milliseconds 500
+    }
+    if (-not $ready) {
+      $deskLog = Join-Path $appHome 'desktop.log'
+      $tail = if (Test-Path $deskLog) { (Get-Content $deskLog -Tail 12 -ErrorAction SilentlyContinue) -join "`r`n" } else { 'desktop.log ainda nao foi criado.' }
+      throw "O servidor do Bernardo nao respondeu em http://127.0.0.1:8000/health.`r`nLog ($deskLog):`r`n$tail"
+    }
   }
-  Say 'Bernardo foi iniciado.' 'Green'
+  Say 'Bernardo foi iniciado em http://127.0.0.1:8000' 'Green'
   Start-Sleep -Seconds 2
   $form.Close()
   exit 0
