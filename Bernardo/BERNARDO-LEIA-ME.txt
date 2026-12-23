@@ -1,0 +1,24 @@
+BERNARDO - ASSISTENTE LOCAL PARA WINDOWS 10/11 (64 bits)
+
+INICIAR
+1. Extraia o ZIP para uma pasta normal (nao execute de dentro do ZIP).
+2. Coloque seu modelo .gguf na pasta models.
+3. Abra Start Bernardo.cmd.
+
+Na primeira vez sao instalados uv, Node.js (se faltarem) e as dependencias.
+Precisa de internet e demora alguns minutos. Nao precisa de Ollama.
+
+PASTAS
+- llama/: motor llama.cpp (llama-server, versao b13050; usa a placa de video se houver). Abre junto com o
+  Bernardo, sem janela, na porta local 11436.
+- models/: seus modelos .gguf.
+- logs/: logs da instalacao.
+- %LOCALAPPDATA%\Bernardo\: llama-server.log, desktop.log e
+  desktop-services.log (diagnostico quando algo nao abre).
+
+LIMITES
+- Sem placa de video compativel, o motor usa so o processador.
+- O assistente usa ferramentas; escolha um modelo instruct com suporte a
+  ferramentas (tool calling). Em CPU, a primeira resposta pode demorar.
+- A leitura de tela e a visao ainda dependem da API do Ollama e nao funcionam
+  com o llama.cpp.

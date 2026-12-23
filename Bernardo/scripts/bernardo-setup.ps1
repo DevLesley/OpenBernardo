@@ -1,0 +1,267 @@
+﻿[CmdletBinding()]
+param([switch]$Launch)
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+$Root = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
+Set-Location $Root
+
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+[System.Windows.Forms.Application]::EnableVisualStyles()
+$form = New-Object System.Windows.Forms.Form
+$form.Text = 'Bernardo - Configuracao e diagnostico'
+$form.Size = New-Object System.Drawing.Size(780, 570)
+$form.StartPosition = 'CenterScreen'
+$form.MinimumSize = New-Object System.Drawing.Size(680, 500)
+$form.BackColor = [System.Drawing.Color]::FromArgb(18,20,28)
+$form.ForeColor = [System.Drawing.Color]::White
+$form.TopMost = $true
+
+$header = New-Object System.Windows.Forms.Label
+$header.Text = 'Preparando o Bernardo'
+$header.Font = New-Object System.Drawing.Font('Segoe UI',17,[System.Drawing.FontStyle]::Bold)
+$header.Location = New-Object System.Drawing.Point(22,16)
+$header.Size = New-Object System.Drawing.Size(720,36)
+$form.Controls.Add($header)
+
+$status = New-Object System.Windows.Forms.Label
+$status.Text = 'Verificando dependencias...'
+$status.Location = New-Object System.Drawing.Point(24,58)
+$status.Size = New-Object System.Drawing.Size(720,24)
+$status.ForeColor = [System.Drawing.Color]::FromArgb(90,190,255)
+$form.Controls.Add($status)
+
+$progress = New-Object System.Windows.Forms.ProgressBar
+$progress.Location = New-Object System.Drawing.Point(24,88)
+$progress.Size = New-Object System.Drawing.Size(720,14)
+$progress.Style = 'Marquee'
+$progress.MarqueeAnimationSpeed = 25
+$form.Controls.Add($progress)
+
+$logBox = New-Object System.Windows.Forms.RichTextBox
+$logBox.Location = New-Object System.Drawing.Point(24,116)
+$logBox.Size = New-Object System.Drawing.Size(720,290)
+$logBox.Anchor = 'Top,Bottom,Left,Right'
+$logBox.ReadOnly = $true
+$logBox.BackColor = [System.Drawing.Color]::FromArgb(10,12,18)
+$logBox.ForeColor = [System.Drawing.Color]::Gainsboro
+$logBox.Font = New-Object System.Drawing.Font('Consolas',9)
+$form.Controls.Add($logBox)
+
+$errorTitle = New-Object System.Windows.Forms.Label
+$errorTitle.Text = 'ERROS / DIAGNOSTICO'
+$errorTitle.Location = New-Object System.Drawing.Point(24,416)
+$errorTitle.Size = New-Object System.Drawing.Size(720,22)
+$errorTitle.Anchor = 'Bottom,Left'
+$errorTitle.ForeColor = [System.Drawing.Color]::FromArgb(255,105,105)
+$errorTitle.Font = New-Object System.Drawing.Font('Segoe UI',9,[System.Drawing.FontStyle]::Bold)
+$form.Controls.Add($errorTitle)
+
+$errorBox = New-Object System.Windows.Forms.TextBox
+$errorBox.Location = New-Object System.Drawing.Point(24,442)
+$errorBox.Size = New-Object System.Drawing.Size(720,55)
+$errorBox.Anchor = 'Bottom,Left,Right'
+$errorBox.Multiline = $true
+$errorBox.ReadOnly = $true
+$errorBox.ScrollBars = 'Vertical'
+$errorBox.BackColor = [System.Drawing.Color]::FromArgb(35,15,18)
+$errorBox.ForeColor = [System.Drawing.Color]::FromArgb(255,170,170)
+$errorBox.Text = 'Nenhum erro detectado.'
+$form.Controls.Add($errorBox)
+
+$closeButton = New-Object System.Windows.Forms.Button
+$closeButton.Text = 'Fechar'
+$closeButton.Location = New-Object System.Drawing.Point(654,510)
+$closeButton.Size = New-Object System.Drawing.Size(90,28)
+$closeButton.Anchor = 'Bottom,Right'
+$closeButton.Enabled = $false
+$closeButton.Add_Click({$form.Close()})
+$form.Controls.Add($closeButton)
+$form.Show()
+[System.Windows.Forms.Application]::DoEvents()
+
+function Say([string]$Message,[string]$Color='Cyan') {
+  $status.Text=$Message
+  $logBox.SelectionStart=$logBox.TextLength
+  $logBox.SelectionColor=switch($Color) {
+    'Red' {[System.Drawing.Color]::Salmon}
+    'Green' {[System.Drawing.Color]::LightGreen}
+    'Yellow' {[System.Drawing.Color]::Khaki}
+    default {[System.Drawing.Color]::FromArgb(90,190,255)}
+  }
+  $logBox.AppendText(("[{0}] {1}`r`n" -f (Get-Date -Format 'HH:mm:ss'),$Message))
+  $logBox.SelectionColor=$logBox.ForeColor
+  $logBox.ScrollToCaret()
+  [System.Windows.Forms.Application]::DoEvents()
+}
+function Show-Error([string]$Message) {
+  $errorBox.Text=$Message
+  $errorTitle.Text='ERRO ENCONTRADO - leia o diagnostico'
+  $header.Text='Bernardo encontrou um problema'
+  $status.Text='A configuracao foi interrompida.'
+  $progress.Style='Blocks'; $progress.Value=0
+  $closeButton.Enabled=$true
+  [System.Windows.Forms.Application]::DoEvents()
+}
+function Refresh-Path {
+  $m=[Environment]::GetEnvironmentVariable('Path','Machine')
+  $u=[Environment]::GetEnvironmentVariable('Path','User')
+  $env:Path=[Environment]::ExpandEnvironmentVariables("$m;$u")
+  $env:Path += ";$env:LOCALAPPDATA\Programs\Python\Python313\Scripts;$env:LOCALAPPDATA\Programs\Python\Python313;$env:USERPROFILE\.local\bin;$env:APPDATA\npm;$env:ProgramFiles\nodejs"
+}
+function Confirm-Install([string]$Name) {
+  $a=[System.Windows.Forms.MessageBox]::Show($form,"$Name nao foi encontrado.`r`nDeseja instalar agora?",'Bernardo - Dependencia',[System.Windows.Forms.MessageBoxButtons]::YesNo,[System.Windows.Forms.MessageBoxIcon]::Question)
+  if($a -ne [System.Windows.Forms.DialogResult]::Yes){throw "Instalacao de $Name cancelada."}
+}
+function Install-Winget([string]$Id,[string]$Name) {
+  if(-not (Get-Command winget -ErrorAction SilentlyContinue)){throw "winget ausente. Instale $Name manualmente e tente novamente."}
+  Confirm-Install $Name
+  Say "Instalando $Name..."
+  & winget install --id $Id --exact --silent --accept-source-agreements --accept-package-agreements
+  if($LASTEXITCODE -ne 0){throw "Falha na instalacao de $Name (winget $LASTEXITCODE)."}
+  Refresh-Path
+}
+function Start-LoggedProcess([string]$Exe,[string[]]$Arguments,[string]$Work,[string]$Out,[string]$Err,[string]$Label) {
+  Remove-Item $Out,$Err -Force -ErrorAction SilentlyContinue
+  $p=Start-Process -FilePath $Exe -ArgumentList $Arguments -WorkingDirectory $Work -PassThru -WindowStyle Hidden -RedirectStandardOutput $Out -RedirectStandardError $Err
+  $null=$p.Handle
+  while(-not $p.HasExited) {
+    foreach($f in @($Out,$Err)){
+      if(Test-Path $f){
+        $lines=Get-Content $f -Tail 3 -ErrorAction SilentlyContinue
+        foreach($line in $lines){if($line -and $line -ne $script:lastShown){Say "$Label`: $line";$script:lastShown=$line}}
+      }
+    }
+    [System.Windows.Forms.Application]::DoEvents()
+    Start-Sleep -Milliseconds 350
+    $p.Refresh()
+  }
+  if($p.ExitCode -ne 0){
+    $detail=(Get-Content $Err -Raw -ErrorAction SilentlyContinue)
+    if(-not $detail){$detail=(Get-Content $Out -Raw -ErrorAction SilentlyContinue)}
+    throw "$Label falhou (codigo $($p.ExitCode)). $detail"
+  }
+}
+try {
+  Say 'Verificando Windows e dependencias...'
+  if($env:OS -ne 'Windows_NT'){throw 'Esta versao requer Windows 10 ou 11.'}
+
+  # O Python 3.12 e baixado pelo proprio uv, sem instalacao no Windows.
+  Refresh-Path
+  $uv=Get-Command uv -ErrorAction SilentlyContinue
+  if(-not $uv){
+    Confirm-Install 'uv - gerenciador de dependencias Python'
+    Say 'Instalando uv...'
+    Invoke-RestMethod 'https://astral.sh/uv/install.ps1' | Invoke-Expression
+    Refresh-Path; $uv=Get-Command uv -ErrorAction SilentlyContinue
+  }
+  if(-not $uv){throw 'uv nao foi encontrado depois da instalacao.'}
+
+  # Node.js: Node 26 is valid for the project's >=22.22 engine; npm must be 11.x.
+  Refresh-Path
+  $nodeExe=$null
+  foreach($candidate in @("$env:ProgramFiles\nodejs\node.exe","${env:ProgramFiles(x86)}\nodejs\node.exe","$env:LOCALAPPDATA\Programs\nodejs\node.exe")){
+    if($candidate -and (Test-Path $candidate)){$nodeExe=$candidate;break}
+  }
+  $nodeCmd=Get-Command node -ErrorAction SilentlyContinue
+  if(-not $nodeExe -and $nodeCmd){$nodeExe=$nodeCmd.Source}
+  if(-not $nodeExe){Install-Winget 'OpenJS.NodeJS.LTS' 'Node.js';Refresh-Path;$nodeCmd=Get-Command node -ErrorAction SilentlyContinue;if($nodeCmd){$nodeExe=$nodeCmd.Source}}
+  if(-not $nodeExe){throw 'Node.js foi instalado, mas node.exe nao foi localizado. Reinicie o Windows e tente novamente.'}
+  $nodeDir=Split-Path -Parent $nodeExe
+  if($env:Path -notlike "*$nodeDir*"){$env:Path="$nodeDir;$env:Path"}
+  $npm=Get-Command npm -ErrorAction SilentlyContinue
+  if(-not $npm){$npmPath=Join-Path $nodeDir 'npm.cmd';if(Test-Path $npmPath){$npm=$npmPath}}
+  if(-not $npm){throw 'Node.js existe, mas npm nao foi encontrado.'}
+  $nodeVer=(& $nodeExe --version 2>&1 | Out-String).Trim()
+  if($nodeVer -notmatch '^v(\d+)\.(\d+)' -or [version]"$($Matches[1]).$($Matches[2])" -lt [version]'22.22'){throw "Versao Node.js nao suportada pelo projeto: $nodeVer"}
+  $npmVer=(& npm --version 2>&1 | Out-String).Trim()
+  if($npmVer -notmatch '^11\.'){
+    Say "Ajustando npm para versao 11 (atual: $npmVer)..."
+    & npm install --global npm@11.19.0
+    if($LASTEXITCODE -ne 0){throw 'Nao foi possivel instalar npm 11.19.0.'}
+  }
+  Say "Node.js $nodeVer e npm $((& npm --version 2>&1 | Out-String).Trim()) detectados." 'Green'
+
+  foreach($folder in @('models','skills','logs')){New-Item -ItemType Directory -Force -Path (Join-Path $Root $folder)|Out-Null}
+
+  # Motor llama.cpp que acompanha o projeto (sem Ollama).
+  $llamaDir = Join-Path $Root 'llama'
+  $llama = Join-Path $llamaDir 'llama-server.exe'
+  if (-not (Test-Path $llama)) {
+    Say 'llama-server.exe nao encontrado. Baixando o motor llama.cpp...' 'Yellow'
+    New-Item -ItemType Directory -Force -Path $llamaDir | Out-Null
+    $zipUrl = 'https://github.com/ggml-org/llama.cpp/releases/download/b13662/llama-b13662-bin-win-vulkan-x64.zip'
+    $zipPath = Join-Path $env:TEMP 'llama-win-vulkan.zip'
+    try {
+      Invoke-WebRequest -Uri $zipUrl -OutFile $zipPath -UseBasicParsing
+      Expand-Archive -Path $zipPath -DestinationPath $llamaDir -Force
+      Remove-Item $zipPath -Force -ErrorAction SilentlyContinue
+      # The zip usually extracts to a subfolder; move files up if needed
+      $extracted = Get-ChildItem $llamaDir -Directory | Where-Object { $_.Name -like 'llama*' -or $_.Name -like 'bin*' } | Select-Object -First 1
+      if ($extracted) {
+        Get-ChildItem $extracted.FullName | Move-Item -Destination $llamaDir -Force
+        Remove-Item $extracted.FullName -Recurse -Force -ErrorAction SilentlyContinue
+      }
+    } catch {
+      throw "Falha ao baixar o llama-server: $($_.Exception.Message). Baixe manualmente de $zipUrl e extraia em llama\"
+    }
+    if (-not (Test-Path $llama)) {
+      throw 'Download concluido, mas llama-server.exe nao foi encontrado na pasta llama\. Verifique a extracao.'
+    }
+    Say 'Motor llama.cpp baixado com sucesso.' 'Green'
+  }
+  function Test-Llama { try { $p = Start-Process $llama -ArgumentList '--version' -PassThru -Wait -WindowStyle Hidden; return $p.ExitCode -eq 0 } catch { return $false } }
+  if (-not (Test-Llama)) {
+    Install-Winget 'Microsoft.VCRedist.2015+.x64' 'Microsoft Visual C++ Redistributable'
+    if (-not (Test-Llama)) { throw 'O llama-server nao executa neste Windows. Reinicie o computador e tente novamente.' }
+  }
+
+  $appHome=Join-Path $env:LOCALAPPDATA 'Bernardo'
+  New-Item -ItemType Directory -Force -Path $appHome|Out-Null
+  $configPath=Join-Path $appHome 'config.toml'
+  Copy-Item (Join-Path $Root 'configs\ultron\config.toml') $configPath -Force
+  $env:OPENJARVIS_HOME=$appHome
+  $env:OPENJARVIS_CONFIG=$configPath
+
+  # So reinstala quando as dependencias (ou a pasta do projeto) mudam:
+  # reinstalar com o Bernardo aberto falha porque os arquivos estao em uso.
+  $pythonw=Join-Path $Root '.venv\Scripts\pythonw.exe'
+  $stampFile=Join-Path $Root 'logs\install.stamp'
+  $stamp=$Root
+  foreach($f in @('uv.lock','pyproject.toml','frontend\package-lock.json')){$stamp+=';'+(Get-FileHash (Join-Path $Root $f)).Hash}
+  $installed=(Test-Path $pythonw) -and (Test-Path (Join-Path $Root 'frontend\node_modules')) -and (Test-Path $stampFile) -and ((Get-Content $stampFile -Raw).Trim() -eq $stamp)
+  if(-not $installed){
+    Say 'Instalando dependencias Python (a primeira vez demora varios minutos)...'
+    Start-LoggedProcess $uv.Source @('sync','--frozen','--python','3.12','--extra','desktop','--extra','ultron-desktop','--extra','browser') $Root (Join-Path $Root 'logs\uv.log') (Join-Path $Root 'logs\uv-error.log') 'Python'
+    Say 'Instalando a interface...'
+    Start-LoggedProcess (Get-Command npm.cmd).Source @('ci','--no-fund','--no-audit') (Join-Path $Root 'frontend') (Join-Path $Root 'logs\npm.log') (Join-Path $Root 'logs\npm-error.log') 'Interface'
+    Set-Content -Path $stampFile -Value $stamp -Encoding UTF8
+  }
+
+  # Modelos de voz (Whisper) baixados aqui, para o servidor nao travar ao abrir.
+  $voiceStamp=Join-Path $Root 'logs\whisper-base.stamp'
+  if(-not (Test-Path $voiceStamp)){
+    Say 'Baixando o reconhecimento de voz em portugues (cerca de 220 MB, so na primeira vez)...'
+    Start-LoggedProcess (Join-Path $Root '.venv\Scripts\python.exe') @('-c','"from faster_whisper import download_model as d; d(''tiny''); d(''base'')"') $Root (Join-Path $Root 'logs\voz.log') (Join-Path $Root 'logs\voz-error.log') 'Voz'
+    Set-Content -Path $voiceStamp -Value 'ok'
+  }
+
+  if(-not (Get-ChildItem (Join-Path $Root 'models') -Filter '*.gguf' -Recurse -ErrorAction SilentlyContinue)){
+    Say 'Nenhum modelo .gguf em models\. O Bernardo abre mesmo assim; coloque o arquivo la quando quiser.' 'Yellow'
+  }
+  if($Launch){
+    if(-not (Test-Path $pythonw)){throw 'pythonw.exe nao apareceu no ambiente virtual criado pelo uv.'}
+    # Start-Process herda o ambiente; funciona com nomes de usuario acentuados.
+    Start-Process -FilePath $pythonw -ArgumentList '-m','ultron.ultron_desktop','--open' -WorkingDirectory $Root
+  }
+  Say 'Bernardo foi iniciado.' 'Green'
+  Start-Sleep -Seconds 2
+  $form.Close()
+  exit 0
+}catch{
+  $detail=$_.Exception.Message
+  Say $detail 'Red'
+  Show-Error $detail
+  while($form.Visible){[System.Windows.Forms.Application]::DoEvents();Start-Sleep -Milliseconds 100}
+  exit 1
+}
