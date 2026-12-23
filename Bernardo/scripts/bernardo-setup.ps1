@@ -278,13 +278,34 @@ try {
     Start-LoggedProcess $uv.Source $uvArgs $Root (Join-Path $Root 'logs\uv.log') (Join-Path $Root 'logs\uv-error.log') 'Python'
 
     Say 'Instalando a interface...'
-    $npmArgs = if (Test-Path (Join-Path $Root 'frontend\package-lock.json')) {
-      @('ci','--no-fund','--no-audit')
-    } else {
-      @('install','--no-fund','--no-audit')
+    $frontendDir = Join-Path $Root 'frontend'
+    $npmOut = Join-Path $Root 'logs\npm.log'
+    $npmErr = Join-Path $Root 'logs\npm-error.log'
+    $frontendInstalled = $false
+    if (Test-Path (Join-Path $frontendDir 'package-lock.json')) {
+      try {
+        Start-LoggedProcess $npmExe @('ci','--no-fund','--no-audit','--workspaces=false') $frontendDir $npmOut $npmErr 'Interface'
+        $frontendInstalled = $true
+      } catch {
+        Say 'npm ci falhou (lockfile desatualizado ou conflito de workspace). Usando npm install...' 'Yellow'
+      }
     }
-    Start-LoggedProcess $npmExe $npmArgs (Join-Path $Root 'frontend') (Join-Path $Root 'logs\npm.log') (Join-Path $Root 'logs\npm-error.log') 'Interface'
+    if (-not $frontendInstalled) {
+      try {
+        Start-LoggedProcess $npmExe @('install','--no-fund','--no-audit','--workspaces=false') $frontendDir $npmOut $npmErr 'Interface'
+      } catch {
+        Say 'npm install encontrou conflito de dependencias. Tentando com --legacy-peer-deps...' 'Yellow'
+        Start-LoggedProcess $npmExe @('install','--no-fund','--no-audit','--workspaces=false','--legacy-peer-deps') $frontendDir $npmOut $npmErr 'Interface'
+      }
+    }
     Set-Content -Path $stampFile -Value $stamp -Encoding UTF8
+  }
+
+  # Garante que a interface compilada exista para o servidor local entregar.
+  $staticIndex = Join-Path $Root 'src\ultron\server\static\index.html'
+  if (-not (Test-Path $staticIndex)) {
+    Say 'Compilando a interface (primeira execucao)...'
+    Start-LoggedProcess $npmExe @('run','build') (Join-Path $Root 'frontend') (Join-Path $Root 'logs\npm-build.log') (Join-Path $Root 'logs\npm-build-error.log') 'Build'
   }
 
   if(-not (Test-Path $venvPython)){
