@@ -9,20 +9,137 @@ import logging
 import math
 import os
 import platform
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
 import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
 import wave
+import zipfile
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 from pathlib import Path
 from typing import Any
 
 _ROOT = Path(__file__).resolve().parents[3]
 _VOICES_DIR = _ROOT / "voices"
+_PIPER_BIN_DIR = _VOICES_DIR / "piper"
 _IS_WINDOWS = platform.system() == "Windows"
 _CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+
+_HF_PIPER_BASE = "https://huggingface.co/rhasspy/piper-voices/resolve/main/"
+_HF_CATALOG_URL = _HF_PIPER_BASE + "voices.json"
+_PIPER_WIN_ZIP_FALLBACK = "https://github.com/rhasspy/piper/releases/download/2023.11.14-2/piper_windows_amd64.zip"
+_VOICE_ID_RE = re.compile(r"^[A-Za-z0-9_.\-]{3,90}$")
+_SAFE_REL_PATH_RE = re.compile(r"^[A-Za-z0-9_.\-/]+$")
+
+_CATALOG_CACHE: dict[str, Any] = {"ts": 0.0, "entries": None, "online": False}
+_CATALOG_LOCK = threading.Lock()
+_INSTALL_LOCK = threading.Lock()
+
+# Curated free, redistributable Piper voices (prioritizing pt-BR).
+CURATED_PIPER_VOICES: list[dict[str, Any]] = [
+    {
+        "id": "pt_BR-faber-medium",
+        "name": "Faber (Masculino · Brasil)",
+        "lang": "pt_BR",
+        "lang_label": "Português (Brasil)",
+        "quality": "medium",
+        "gender": "Male",
+        "size_mb": 63,
+        "license": "CC0",
+        "onnx_rel": "pt/pt_BR/faber/medium/pt_BR-faber-medium.onnx",
+        "json_rel": "pt/pt_BR/faber/medium/pt_BR-faber-medium.onnx.json",
+    },
+    {
+        "id": "pt_BR-cadu-medium",
+        "name": "Cadu (Masculino · Brasil)",
+        "lang": "pt_BR",
+        "lang_label": "Português (Brasil)",
+        "quality": "medium",
+        "gender": "Male",
+        "size_mb": 63,
+        "license": "CC0",
+        "onnx_rel": "pt/pt_BR/cadu/medium/pt_BR-cadu-medium.onnx",
+        "json_rel": "pt/pt_BR/cadu/medium/pt_BR-cadu-medium.onnx.json",
+    },
+    {
+        "id": "pt_BR-jeff-medium",
+        "name": "Jeff (Masculino · Brasil)",
+        "lang": "pt_BR",
+        "lang_label": "Português (Brasil)",
+        "quality": "medium",
+        "gender": "Male",
+        "size_mb": 63,
+        "license": "CC0",
+        "onnx_rel": "pt/pt_BR/jeff/medium/pt_BR-jeff-medium.onnx",
+        "json_rel": "pt/pt_BR/jeff/medium/pt_BR-jeff-medium.onnx.json",
+    },
+    {
+        "id": "en_GB-alan-medium",
+        "name": "Alan (Masculino · Britânico / estilo Jarvis)",
+        "lang": "en_GB",
+        "lang_label": "Inglês (Reino Unido)",
+        "quality": "medium",
+        "gender": "Male",
+        "size_mb": 63,
+        "license": "CC0",
+        "onnx_rel": "en/en_GB/alan/medium/en_GB-alan-medium.onnx",
+        "json_rel": "en/en_GB/alan/medium/en_GB-alan-medium.onnx.json",
+    },
+    {
+        "id": "en_GB-northern_english_male-medium",
+        "name": "Northern Male (Grave · Britânico)",
+        "lang": "en_GB",
+        "lang_label": "Inglês (Reino Unido)",
+        "quality": "medium",
+        "gender": "Male",
+        "size_mb": 63,
+        "license": "CC0",
+        "onnx_rel": "en/en_GB/northern_english_male/medium/en_GB-northern_english_male-medium.onnx",
+        "json_rel": "en/en_GB/northern_english_male/medium/en_GB-northern_english_male-medium.onnx.json",
+    },
+    {
+        "id": "en_US-ryan-medium",
+        "name": "Ryan (Masculino · Americano)",
+        "lang": "en_US",
+        "lang_label": "Inglês (EUA)",
+        "quality": "medium",
+        "gender": "Male",
+        "size_mb": 63,
+        "license": "CC0",
+        "onnx_rel": "en/en_US/ryan/medium/en_US-ryan-medium.onnx",
+        "json_rel": "en/en_US/ryan/medium/en_US-ryan-medium.onnx.json",
+    },
+    {
+        "id": "en_US-joe-medium",
+        "name": "Joe (Masculino grave · Americano)",
+        "lang": "en_US",
+        "lang_label": "Inglês (EUA)",
+        "quality": "medium",
+        "gender": "Male",
+        "size_mb": 63,
+        "license": "CC0",
+        "onnx_rel": "en/en_US/joe/medium/en_US-joe-medium.onnx",
+        "json_rel": "en/en_US/joe/medium/en_US-joe-medium.onnx.json",
+    },
+    {
+        "id": "en_US-lessac-medium",
+        "name": "Lessac (Feminino · Americano)",
+        "lang": "en_US",
+        "lang_label": "Inglês (EUA)",
+        "quality": "medium",
+        "gender": "Female",
+        "size_mb": 63,
+        "license": "CC0",
+        "onnx_rel": "en/en_US/lessac/medium/en_US-lessac-medium.onnx",
+        "json_rel": "en/en_US/lessac/medium/en_US-lessac-medium.onnx.json",
+    },
+]
 
 _PREFERRED_PIPER_VOICES = (
     "pt_BR-faber-medium",
@@ -239,17 +356,72 @@ def _list_sapi_voices() -> list[dict[str, str]]:
         return []
 
 
+def _find_piper_binary() -> Path | None:
+    exe_name = "piper.exe" if _IS_WINDOWS else "piper"
+    candidates = [
+        _VOICES_DIR / "piper" / exe_name,
+        _VOICES_DIR / "piper" / "piper" / exe_name,
+    ]
+    for c in candidates:
+        if c.is_file():
+            return c
+    found = shutil.which(exe_name)
+    return Path(found) if found else None
+
+
+def piper_engine_status() -> dict[str, Any]:
+    binary = _find_piper_binary()
+    if binary is not None:
+        return {"ready": True, "backend": "binary", "path": str(binary)}
+    try:
+        import piper  # noqa: F401  # type: ignore[import-not-found]
+        return {"ready": True, "backend": "python", "path": ""}
+    except ImportError:
+        return {"ready": False, "backend": "missing", "path": ""}
+
+
+def _lang_label_from_code(code: str) -> str:
+    c = (code or "").replace("-", "_")
+    low = c.lower()
+    if low == "pt_br":
+        return "Português (Brasil)"
+    if low == "pt_pt":
+        return "Português (Portugal)"
+    if low.startswith("pt"):
+        return f"Português ({c})"
+    if low == "en_gb":
+        return "Inglês (Reino Unido)"
+    if low == "en_us":
+        return "Inglês (EUA)"
+    if low.startswith("en"):
+        return f"Inglês ({c})"
+    if low.startswith("es"):
+        return f"Espanhol ({c})"
+    return c or "Outro"
+
+
+def _guess_gender(name: str) -> str:
+    low = name.lower()
+    if any(k in low for k in ("faber", "cadu", "jeff", "edresson", "alan", "ryan", "joe", "george", "alex", "santa", "male", "adam", "michael", "daniel", "antonio", "ricardo", "tug")):
+        return "Male"
+    if any(k in low for k in ("lessac", "emma", "isabella", "bella", "dora", "maria", "female", "amy", "alba", "cori", "jenny", "kristin")):
+        return "Female"
+    return "Unknown"
+
+
 def list_available_voices() -> list[dict[str, str]]:
     """Return every selectable offline voice installed on this machine."""
     voices: list[dict[str, str]] = []
     for p in _list_piper_models():
+        low = p.stem.lower()
+        lang = "pt-BR" if "pt_br" in low or "pt-br" in low else ("pt-PT" if "pt_pt" in low or "pt-pt" in low else ("en-GB" if "en_gb" in low else ("en-US" if "en_us" in low else "")))
         voices.append(
             {
                 "id": f"piper:{p.stem}",
-                "label": f"{p.stem} · Piper offline",
+                "label": f"{p.stem} · Piper offline" + (" (pt-BR)" if lang == "pt-BR" else ""),
                 "backend": "piper",
-                "lang": "pt-BR" if "pt_br" in p.stem.lower() else "",
-                "gender": "Male" if any(k in p.stem.lower() for k in ("faber", "cadu", "jeff", "edresson")) else "Unknown",
+                "lang": lang,
+                "gender": _guess_gender(p.stem),
             }
         )
 
@@ -450,6 +622,55 @@ def apply_ultron_fx(wav_bytes: bytes, *, gender: str = "Male") -> bytes:
     return apply_voice_effect(wav_bytes, effect="jarvis", gender=gender)
 
 
+def _run_piper_binary(
+    piper_bin: Path,
+    model_path: Path,
+    text: str,
+    speed: float,
+) -> tuple[bytes, str] | None:
+    out_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as f_out:
+            out_path = Path(f_out.name)
+        length_scale = max(0.75, min(1.35, 1.0 / max(speed, 0.5)))
+        cmd = [
+            str(piper_bin),
+            "--model",
+            str(model_path),
+            "--config",
+            f"{model_path}.json",
+            "--length_scale",
+            f"{length_scale:.2f}",
+            "--output_file",
+            str(out_path),
+        ]
+        # Important on Windows: run from piper.exe's directory so espeak-ng-data & DLLs are found.
+        proc = subprocess.run(
+            cmd,
+            input=text.encode("utf-8"),
+            capture_output=True,
+            timeout=30,
+            cwd=str(piper_bin.parent),
+            shell=False,
+            creationflags=_CREATE_NO_WINDOW if _IS_WINDOWS else 0,
+        )
+        if proc.returncode == 0:
+            wav_bytes = out_path.read_bytes()
+            if len(wav_bytes) > 64:
+                return wav_bytes, _guess_gender(model_path.stem)
+        err = (proc.stderr or b"").decode("utf-8", errors="replace").strip()
+        logging.warning("piper CLI falhou (código %s): %s", proc.returncode, err[:240])
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        logging.warning("Erro ao executar piper CLI: %s", exc)
+    finally:
+        if out_path is not None:
+            try:
+                out_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+    return None
+
+
 def _try_piper(
     text: str,
     speed: float,
@@ -459,6 +680,13 @@ def _try_piper(
     model_path = find_piper_voice_model(preferred_stem)
     if model_path is None:
         return None
+
+    # Prefer the standalone piper.exe binary first (zero Python 3.12 wheel issues on Windows).
+    piper_bin = _find_piper_binary()
+    if piper_bin is not None:
+        res = _run_piper_binary(piper_bin, model_path, text, speed)
+        if res is not None:
+            return res
 
     if not _piper_failed:
         with _piper_lock:
@@ -485,53 +713,358 @@ def _try_piper(
                             _piper_voice.synthesize_wav(text, wf)
                     wav_bytes = buf.getvalue()
                     if len(wav_bytes) > 64:
-                        return wav_bytes, "Male"
+                        return wav_bytes, _guess_gender(model_path.stem)
                 except ImportError:
                     _piper_failed = True
                 except Exception as exc:
-                    logging.warning("Piper Python TTS falhou (%s); tentando CLI/fallback.", exc)
+                    logging.warning("Piper Python TTS falhou (%s); tentando fallback.", exc)
 
-    exe_name = "piper.exe" if _IS_WINDOWS else "piper"
-    local_bin = _VOICES_DIR / "piper" / exe_name
-    piper_bin = str(local_bin) if local_bin.is_file() else shutil.which(exe_name)
-    if not piper_bin:
-        return None
-
-    out_path: Path | None = None
-    try:
-        with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as f_out:
-            out_path = Path(f_out.name)
-        length_scale = max(0.75, min(1.35, 1.0 / max(speed, 0.5)))
-        proc = subprocess.run(
-            [
-                piper_bin,
-                "--model",
-                str(model_path),
-                "--length_scale",
-                f"{length_scale:.2f}",
-                "--output_file",
-                str(out_path),
-            ],
-            input=text.encode("utf-8"),
-            capture_output=True,
-            timeout=30,
-            shell=False,
-            creationflags=_CREATE_NO_WINDOW if _IS_WINDOWS else 0,
-        )
-        if proc.returncode == 0:
-            wav_bytes = out_path.read_bytes()
-            if len(wav_bytes) > 64:
-                return wav_bytes, "Male"
-        logging.warning("piper CLI falhou (código %s).", proc.returncode)
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        logging.warning("Erro ao executar piper CLI: %s", exc)
-    finally:
-        if out_path is not None:
-            try:
-                out_path.unlink(missing_ok=True)
-            except OSError:
-                pass
     return None
+
+
+def _reset_piper_cache() -> None:
+    global _piper_voice, _piper_model_path, _piper_failed
+    with _piper_lock:
+        _piper_voice = None
+        _piper_model_path = None
+        _piper_failed = False
+
+
+def _validate_safe_rel_path(rel: str) -> str:
+    clean = (rel or "").strip().lstrip("/")
+    if not clean or ".." in clean.split("/") or not _SAFE_REL_PATH_RE.match(clean):
+        raise ValueError(f"Caminho inválido no catálogo de vozes: {rel}")
+    return clean
+
+
+def _download_to_file(url: str, dest: Path, *, timeout_s: int = 180, allowed_hosts: set[str]) -> None:
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme != "https" or (parsed.hostname or "").lower() not in allowed_hosts:
+        raise ValueError(f"Host não permitido para download: {parsed.hostname}")
+
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = dest.with_suffix(dest.suffix + ".tmp")
+    req = urllib.request.Request(url, headers={"User-Agent": "Bernardo-Voice-Installer/1.0"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp, open(tmp_path, "wb") as out:
+            shutil.copyfileobj(resp, out, length=256 * 1024)
+        os.replace(tmp_path, dest)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _load_full_catalog(refresh: bool = False) -> tuple[list[dict[str, Any]], bool]:
+    """Return (entries, online_ok) merging curated voices with live rhasspy/piper-voices catalog."""
+    now = time.time()
+    with _CATALOG_LOCK:
+        if not refresh and _CATALOG_CACHE["entries"] is not None and (now - _CATALOG_CACHE["ts"]) < 900:
+            return _CATALOG_CACHE["entries"], bool(_CATALOG_CACHE["online"])
+
+    by_id: dict[str, dict[str, Any]] = {v["id"]: dict(v, curated=True) for v in CURATED_PIPER_VOICES}
+    online_ok = False
+    try:
+        req = urllib.request.Request(_HF_CATALOG_URL, headers={"User-Agent": "Bernardo-Voice-Catalog/1.0"})
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            raw = json.loads(resp.read().decode("utf-8"))
+        if isinstance(raw, dict):
+            online_ok = True
+            for key, meta in raw.items():
+                if not isinstance(key, str) or not _VOICE_ID_RE.match(key) or not isinstance(meta, dict):
+                    continue
+                files = meta.get("files") or {}
+                if not isinstance(files, dict):
+                    continue
+                onnx_rel = ""
+                json_rel = ""
+                size_bytes = 0
+                for rel, finfo in files.items():
+                    if not isinstance(rel, str):
+                        continue
+                    if rel.endswith(".onnx") and not rel.endswith(".onnx.json"):
+                        onnx_rel = rel
+                        if isinstance(finfo, dict):
+                            size_bytes = int(finfo.get("size_bytes") or 0)
+                    elif rel.endswith(".onnx.json"):
+                        json_rel = rel
+                if not onnx_rel or not json_rel:
+                    continue
+                try:
+                    onnx_rel = _validate_safe_rel_path(onnx_rel)
+                    json_rel = _validate_safe_rel_path(json_rel)
+                except ValueError:
+                    continue
+
+                lang_meta = meta.get("language") or {}
+                lang_code = str(lang_meta.get("code") or key.split("-", 1)[0]).replace("-", "_")
+                lang_native = str(lang_meta.get("name_native") or "")
+                speaker_name = str(meta.get("name") or key).replace("_", " ").title()
+                quality = str(meta.get("quality") or "medium")
+                size_mb = max(1, round(size_bytes / (1024 * 1024))) if size_bytes > 0 else 63
+                existing = by_id.get(key)
+                by_id[key] = {
+                    "id": key,
+                    "name": existing["name"] if existing else f"{speaker_name} ({_guess_gender(key) if _guess_gender(key) != 'Unknown' else lang_native or lang_code})",
+                    "lang": lang_code,
+                    "lang_label": _lang_label_from_code(lang_code),
+                    "quality": quality,
+                    "gender": existing["gender"] if existing else _guess_gender(key),
+                    "size_mb": size_mb,
+                    "license": "CC0 / Livre",
+                    "curated": bool(existing),
+                    "onnx_rel": onnx_rel,
+                    "json_rel": json_rel,
+                }
+    except Exception as exc:
+        logging.warning("Falha ao buscar catálogo online de vozes Piper: %s", exc)
+
+    entries = list(by_id.values())
+
+    def _sort_key(item: dict[str, Any]) -> tuple[int, int, str, str]:
+        lang = str(item.get("lang") or "").lower()
+        lang_rank = 0 if lang == "pt_br" else (1 if lang.startswith("pt") else (2 if lang == "en_gb" else (3 if lang.startswith("en") else 4)))
+        curated_rank = 0 if item.get("curated") else 1
+        return (lang_rank, curated_rank, str(item.get("name") or "").lower(), str(item.get("id") or ""))
+
+    entries.sort(key=_sort_key)
+    with _CATALOG_LOCK:
+        _CATALOG_CACHE["ts"] = now
+        _CATALOG_CACHE["entries"] = entries
+        _CATALOG_CACHE["online"] = online_ok
+    return entries, online_ok
+
+
+def fetch_voice_catalog(refresh: bool = False, lang: str = "", q: str = "") -> dict[str, Any]:
+    entries, online_ok = _load_full_catalog(refresh=refresh)
+    installed_stems = {p.stem for p in _list_piper_models()}
+
+    lang_f = (lang or "").strip().lower().replace("-", "_")
+    q_f = (q or "").strip().lower()
+
+    out: list[dict[str, Any]] = []
+    for item in entries:
+        il = str(item.get("lang") or "").lower().replace("-", "_")
+        if lang_f and lang_f != "all":
+            if lang_f == "pt":
+                if not il.startswith("pt"):
+                    continue
+            elif lang_f == "en":
+                if not il.startswith("en"):
+                    continue
+            elif il != lang_f:
+                continue
+        if q_f:
+            hay = f"{item['id']} {item['name']} {item['lang']} {item['lang_label']} {item['quality']}".lower()
+            if q_f not in hay:
+                continue
+        out.append(
+            {
+                "id": item["id"],
+                "name": item["name"],
+                "lang": item["lang"],
+                "lang_label": item["lang_label"],
+                "quality": item["quality"],
+                "gender": item["gender"],
+                "size_mb": item["size_mb"],
+                "license": item["license"],
+                "curated": bool(item.get("curated")),
+                "installed": item["id"] in installed_stems,
+            }
+        )
+
+    eng = piper_engine_status()
+    return {
+        "voices": out[:120],
+        "total": len(out),
+        "online": online_ok,
+        "piper_ready": bool(eng["ready"]),
+        "piper_backend": eng["backend"],
+    }
+
+
+def _safe_extract_zip(zip_path: Path, dest_dir: Path) -> None:
+    """Safely extract zip contents, blocking Zip Slip path traversal."""
+    dest_resolved = dest_dir.resolve()
+    dest_prefix = str(dest_resolved) + os.sep
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        for member in zf.infolist():
+            target = (dest_resolved / member.filename).resolve()
+            if str(target) != str(dest_resolved) and not str(target).startswith(dest_prefix):
+                raise ValueError(f"Arquivo ZIP contém caminho inválido: {member.filename}")
+        zf.extractall(dest_resolved)
+
+
+def install_piper_engine() -> dict[str, Any]:
+    """Download and extract the standalone official Piper binary (fixes Windows Python 3.12 pip errors)."""
+    current = piper_engine_status()
+    if current["ready"]:
+        return {"ok": True, "already_installed": True, **current}
+    if not _IS_WINDOWS:
+        raise RuntimeError(
+            "Instalação automática do binário está configurada para Windows. No Linux/macOS, instale `piper-tts` no ambiente Python."
+        )
+
+    with _INSTALL_LOCK:
+        current = piper_engine_status()
+        if current["ready"]:
+            return {"ok": True, "already_installed": True, **current}
+
+        zip_url = _PIPER_WIN_ZIP_FALLBACK
+        try:
+            req = urllib.request.Request(
+                "https://api.github.com/repos/rhasspy/piper/releases/latest",
+                headers={"User-Agent": "Bernardo-Voice-Installer/1.0"},
+            )
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                rel = json.loads(resp.read().decode("utf-8"))
+            for asset in rel.get("assets") or []:
+                name = str(asset.get("name") or "")
+                url = str(asset.get("browser_download_url") or "")
+                if name.lower() == "piper_windows_amd64.zip" and url.startswith("https://github.com/"):
+                    zip_url = url
+                    break
+        except Exception as exc:
+            logging.info("Usando link padrão do Piper Windows (%s).", exc)
+
+        tmp_zip: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(suffix=".zip", delete=False) as tf:
+                tmp_zip = Path(tf.name)
+            _download_to_file(
+                zip_url,
+                tmp_zip,
+                timeout_s=240,
+                allowed_hosts={"github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com"},
+            )
+            _PIPER_BIN_DIR.mkdir(parents=True, exist_ok=True)
+            _safe_extract_zip(tmp_zip, _PIPER_BIN_DIR)
+            # Flatten nested piper/piper.exe if archive includes a top-level piper/ folder.
+            nested = _PIPER_BIN_DIR / "piper" / "piper.exe"
+            top = _PIPER_BIN_DIR / "piper.exe"
+            if nested.is_file() and not top.is_file():
+                for child in nested.parent.iterdir():
+                    target = _PIPER_BIN_DIR / child.name
+                    if target.exists():
+                        if target.is_dir():
+                            shutil.rmtree(target)
+                        else:
+                            target.unlink()
+                    shutil.move(str(child), str(target))
+                try:
+                    nested.parent.rmdir()
+                except OSError:
+                    pass
+        except Exception as exc:
+            raise RuntimeError(f"Falha ao baixar o motor Piper portátil: {exc}") from exc
+        finally:
+            if tmp_zip is not None:
+                try:
+                    tmp_zip.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+        _reset_piper_cache()
+        status = piper_engine_status()
+        if not status["ready"]:
+            raise RuntimeError("Download do Piper concluído, mas piper.exe não foi encontrado em voices/piper/.")
+        return {"ok": True, "already_installed": False, **status}
+
+
+def install_voice_from_catalog(voice_id: str) -> dict[str, Any]:
+    """Download a voice from the verified rhasspy/piper-voices catalog into Bernardo/voices/."""
+    vid = (voice_id or "").strip()
+    if not _VOICE_ID_RE.match(vid):
+        raise ValueError("Identificador de voz inválido.")
+
+    entries, _ = _load_full_catalog(refresh=False)
+    match = next((e for e in entries if e["id"] == vid), None)
+    if match is None:
+        # Refresh once in case the user picked a newly added voice.
+        entries, _ = _load_full_catalog(refresh=True)
+        match = next((e for e in entries if e["id"] == vid), None)
+    if match is None:
+        raise ValueError(f"Voz não encontrada no catálogo oficial: {vid}")
+
+    onnx_rel = _validate_safe_rel_path(match["onnx_rel"])
+    json_rel = _validate_safe_rel_path(match["json_rel"])
+
+    voices_root = _VOICES_DIR.resolve()
+    voices_root.mkdir(parents=True, exist_ok=True)
+    onnx_dest = (voices_root / f"{vid}.onnx").resolve()
+    json_dest = (voices_root / f"{vid}.onnx.json").resolve()
+    if onnx_dest.parent != voices_root or json_dest.parent != voices_root:
+        raise ValueError("Destino de instalação fora da pasta voices/.")
+
+    onnx_url = _HF_PIPER_BASE + urllib.parse.quote(onnx_rel, safe="/") + "?download=true"
+    json_url = _HF_PIPER_BASE + urllib.parse.quote(json_rel, safe="/") + "?download=true"
+    hf_hosts = {
+        "huggingface.co",
+        "cdn-lfs.huggingface.co",
+        "cdn-lfs-us-1.huggingface.co",
+        "cdn-lfs-eu-1.huggingface.co",
+        "cas-bridge.xethub.hf.co",
+    }
+
+    with _INSTALL_LOCK:
+        # Also auto-install standalone piper.exe on Windows if missing so the voice works immediately.
+        engine_msg = ""
+        if _IS_WINDOWS and not piper_engine_status()["ready"]:
+            try:
+                install_piper_engine()
+            except Exception as exc:
+                engine_msg = str(exc)
+
+        try:
+            _download_to_file(onnx_url, onnx_dest, timeout_s=300, allowed_hosts=hf_hosts)
+            _download_to_file(json_url, json_dest, timeout_s=60, allowed_hosts=hf_hosts)
+            if onnx_dest.stat().st_size < 1_000_000:
+                raise RuntimeError("Arquivo .onnx baixado veio incompleto.")
+            json.loads(json_dest.read_text(encoding="utf-8"))
+        except Exception as exc:
+            for p in (onnx_dest, json_dest):
+                try:
+                    p.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            raise RuntimeError(f"Falha ao baixar a voz {vid}: {exc}") from exc
+
+    _reset_piper_cache()
+    eng = piper_engine_status()
+    return {
+        "ok": True,
+        "installed": True,
+        "voice_id": f"piper:{vid}",
+        "id": vid,
+        "name": match["name"],
+        "lang": match["lang"],
+        "piper_ready": bool(eng["ready"]),
+        "piper_backend": eng["backend"],
+        "engine_warning": engine_msg,
+    }
+
+
+def delete_installed_voice(voice_id: str) -> dict[str, Any]:
+    raw = (voice_id or "").strip()
+    if raw.startswith("piper:"):
+        raw = raw[6:].strip()
+    if not _VOICE_ID_RE.match(raw):
+        raise ValueError("Identificador de voz inválido.")
+    voices_root = _VOICES_DIR.resolve()
+    onnx_path = (voices_root / f"{raw}.onnx").resolve()
+    json_path = (voices_root / f"{raw}.onnx.json").resolve()
+    if onnx_path.parent != voices_root or json_path.parent != voices_root:
+        raise ValueError("Caminho de voz inválido.")
+    removed = False
+    for p in (onnx_path, json_path):
+        if p.is_file():
+            p.unlink()
+            removed = True
+    _reset_piper_cache()
+    return {"ok": True, "removed": removed, "id": raw}
 
 
 def _try_kokoro(text: str, voice_id: str | None, speed: float) -> tuple[bytes, str] | None:

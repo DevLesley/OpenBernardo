@@ -46,6 +46,18 @@ type Accent = keyof typeof ACCENTS;
 type VoiceEffect = 'jarvis' | 'ultron' | 'radio' | 'clean';
 type VoiceEffectOption = { id: VoiceEffect; label: string };
 type ServerVoice = { id: string; label: string; backend: string; lang: string; gender: string };
+type CatalogVoice = {
+  id: string;
+  name: string;
+  lang: string;
+  lang_label: string;
+  quality: string;
+  gender: string;
+  size_mb: number;
+  license: string;
+  curated: boolean;
+  installed: boolean;
+};
 
 const VOICE_EFFECTS_FALLBACK: VoiceEffectOption[] = [
   { id: 'jarvis', label: 'J.A.R.V.I.S. (grave metálico, Homem de Ferro)' },
@@ -435,7 +447,139 @@ export function UltronPage() {
   const [localModels, setLocalModels] = useState<{ id: string; owned_by?: string; size_mb?: number; loaded?: boolean }[]>([]);
   const [serverVoices, setServerVoices] = useState<ServerVoice[]>([]);
   const [voiceEffects, setVoiceEffects] = useState<VoiceEffectOption[]>(VOICE_EFFECTS_FALLBACK);
+  const [piperReady, setPiperReady] = useState<boolean>(true);
+  const [ptBrInstalled, setPtBrInstalled] = useState<boolean>(true);
   const [testingVoice, setTestingVoice] = useState(false);
+  const [showVoiceStore, setShowVoiceStore] = useState(false);
+  const [catalogVoices, setCatalogVoices] = useState<CatalogVoice[]>([]);
+  const [catalogLoading, setCatalogLoading] = useState(false);
+  const [catalogOnline, setCatalogOnline] = useState<boolean | null>(null);
+  const [catalogLang, setCatalogLang] = useState('pt_BR');
+  const [catalogQuery, setCatalogQuery] = useState('');
+  const [installingVoiceId, setInstallingVoiceId] = useState('');
+  const [installingEngine, setInstallingEngine] = useState(false);
+  const [voiceStoreMsg, setVoiceStoreMsg] = useState('');
+
+  const loadServerVoices = useCallback(() => {
+    return fetch(hub() + '/v1/ultron/voices', { headers: authHeaders() })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        if (!d) return;
+        if (Array.isArray(d.voices)) setServerVoices(d.voices);
+        if (Array.isArray(d.effects) && d.effects.length) setVoiceEffects(d.effects);
+        if (typeof d.piper_ready === 'boolean') setPiperReady(d.piper_ready);
+        if (typeof d.pt_br_installed === 'boolean') setPtBrInstalled(d.pt_br_installed);
+      })
+      .catch(() => undefined);
+  }, []);
+
+  const loadVoiceCatalog = useCallback(
+    async (opts?: { refresh?: boolean; lang?: string; q?: string }) => {
+      setCatalogLoading(true);
+      const lang = opts?.lang ?? catalogLang;
+      const q = opts?.q ?? catalogQuery;
+      const params = new URLSearchParams({
+        lang,
+        q,
+        refresh: opts?.refresh ? '1' : '0',
+      });
+      try {
+        const r = await fetch(`${hub()}/v1/ultron/voices/catalog?${params.toString()}`, {
+          headers: authHeaders(),
+        });
+        if (!r.ok) throw new Error(`HTTP ${r.status}`);
+        const d = await r.json();
+        if (Array.isArray(d?.voices)) setCatalogVoices(d.voices);
+        setCatalogOnline(Boolean(d?.online));
+        if (typeof d?.piper_ready === 'boolean') setPiperReady(d.piper_ready);
+        if (!d?.online) {
+          setVoiceStoreMsg('Sem acesso ao catálogo online agora — mostrando vozes pt-BR e EN recomendadas.');
+        } else {
+          setVoiceStoreMsg('');
+        }
+      } catch (e) {
+        setVoiceStoreMsg(`Não foi possível buscar vozes (${(e as Error).message}).`);
+      } finally {
+        setCatalogLoading(false);
+      }
+    },
+    [catalogLang, catalogQuery],
+  );
+
+  const installPiperEngine = useCallback(async () => {
+    setInstallingEngine(true);
+    setVoiceStoreMsg('Baixando motor Piper portátil (Windows, ~20 MB)...');
+    try {
+      const r = await fetch(hub() + '/v1/ultron/voices/install-engine', {
+        method: 'POST',
+        headers: authHeaders(),
+      });
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(d?.detail || `HTTP ${r.status}`);
+      setPiperReady(true);
+      setVoiceStoreMsg('Motor Piper portátil instalado! Agora as vozes pt-BR funcionam offline.');
+      await loadServerVoices();
+    } catch (e) {
+      setVoiceStoreMsg(`Erro ao instalar Piper: ${(e as Error).message}`);
+    } finally {
+      setInstallingEngine(false);
+    }
+  }, [loadServerVoices]);
+
+  const installCatalogVoice = useCallback(
+    async (voiceId: string) => {
+      setInstallingVoiceId(voiceId);
+      setVoiceStoreMsg(`Baixando e instalando ${voiceId}... isso pode levar alguns segundos.`);
+      try {
+        const r = await fetch(hub() + '/v1/ultron/voices/install', {
+          method: 'POST',
+          headers: authHeaders({ 'Content-Type': 'application/json' }),
+          body: JSON.stringify({ voice_id: voiceId }),
+        });
+        const d = await r.json().catch(() => ({}));
+        if (!r.ok) throw new Error(d?.detail || `HTTP ${r.status}`);
+        await loadServerVoices();
+        await loadVoiceCatalog({ refresh: false });
+        const installedId = String(d?.voice_id || `piper:${voiceId}`);
+        update({ voice: installedId });
+        if (d?.engine_warning) {
+          setVoiceStoreMsg(`Voz ${voiceId} baixada, mas o motor Piper falhou: ${d.engine_warning}`);
+        } else {
+          setVoiceStoreMsg(`Voz ${voiceId} instalada e selecionada! Clique em "Testar voz" para ouvir.`);
+        }
+      } catch (e) {
+        setVoiceStoreMsg(`Erro ao instalar ${voiceId}: ${(e as Error).message}`);
+      } finally {
+        setInstallingVoiceId('');
+      }
+    },
+    [loadServerVoices, loadVoiceCatalog],
+  );
+
+  const deleteCatalogVoice = useCallback(
+    async (voiceId: string) => {
+      try {
+        const r = await fetch(`${hub()}/v1/ultron/voices/${encodeURIComponent(voiceId)}`, {
+          method: 'DELETE',
+          headers: authHeaders(),
+        });
+        if (!r.ok) {
+          const d = await r.json().catch(() => ({}));
+          throw new Error(d?.detail || `HTTP ${r.status}`);
+        }
+        if (settingsRef.current.voice === `piper:${voiceId}`) {
+          update({ voice: '' });
+        }
+        await loadServerVoices();
+        await loadVoiceCatalog({ refresh: false });
+        setVoiceStoreMsg(`Voz ${voiceId} removida.`);
+      } catch (e) {
+        setVoiceStoreMsg(`Erro ao remover ${voiceId}: ${(e as Error).message}`);
+      }
+    },
+    [loadServerVoices, loadVoiceCatalog],
+  );
+
   useEffect(() => {
     const loadModels = () =>
       fetch(hub() + '/v1/models', { headers: authHeaders() })
@@ -444,21 +588,13 @@ export function UltronPage() {
           if (Array.isArray(d?.data)) setLocalModels(d.data);
         })
         .catch(() => undefined);
-    const loadServerVoices = () =>
-      fetch(hub() + '/v1/ultron/voices', { headers: authHeaders() })
-        .then((r) => (r.ok ? r.json() : null))
-        .then((d) => {
-          if (Array.isArray(d?.voices)) setServerVoices(d.voices);
-          if (Array.isArray(d?.effects) && d.effects.length) setVoiceEffects(d.effects);
-        })
-        .catch(() => undefined);
     loadModels();
-    loadServerVoices();
+    void loadServerVoices();
     if (showSettings) {
       loadModels();
-      loadServerVoices();
+      void loadServerVoices();
     }
-  }, [showSettings]);
+  }, [showSettings, loadServerVoices]);
   useEffect(() => {
     const load = () =>
       fetch(hub() + '/v1/ultron/stats', { headers: authHeaders() })
@@ -2069,34 +2205,167 @@ export function UltronPage() {
               </select>
             </label>
 
-            <button
-              type="button"
-              className="jv-reset"
-              disabled={testingVoice}
-              onClick={async () => {
-                setTestingVoice(true);
-                const runId = ++runIdRef.current;
-                const sample = 'Sistemas online. Efeito e voz aplicados.';
-                try {
-                  if (settings.voice.startsWith('browser:') || !isSynced()) {
-                    await playBrowser(sample, runId);
-                  } else {
-                    const blob = await ultronSpeech(sample, {
-                      voiceId: settings.voice || undefined,
-                      speed: settings.rate,
-                      effect: settings.effect,
-                    });
-                    await playKokoro(blob, runId);
+            {!piperReady && (
+              <div className="jv-vstore-warn">
+                <span>Motor Piper não instalado — por isso o Windows pode estar falando em inglês.</span>
+                <button
+                  type="button"
+                  className="jv-reset jv-go"
+                  disabled={installingEngine}
+                  onClick={() => void installPiperEngine()}
+                >
+                  {installingEngine ? 'Instalando…' : 'Instalar Piper portátil'}
+                </button>
+              </div>
+            )}
+
+            {piperReady && !ptBrInstalled && (
+              <p className="jv-hint">
+                Nenhuma voz pt-BR do Piper encontrada em <code>voices/</code>. Clique em <b>Buscar mais vozes</b> para baixar Faber, Cadu ou Jeff em português.
+              </p>
+            )}
+
+            <div className="jv-vstore-actions">
+              <button
+                type="button"
+                className="jv-reset"
+                disabled={testingVoice}
+                onClick={async () => {
+                  setTestingVoice(true);
+                  const runId = ++runIdRef.current;
+                  const sample = 'Sistemas online. Agora estou falando em português do Brasil.';
+                  try {
+                    if (settings.voice.startsWith('browser:') || !isSynced()) {
+                      await playBrowser(sample, runId);
+                    } else {
+                      const blob = await ultronSpeech(sample, {
+                        voiceId: settings.voice || undefined,
+                        speed: settings.rate,
+                        effect: settings.effect,
+                      });
+                      await playKokoro(blob, runId);
+                    }
+                  } catch (e) {
+                    say({ role: 'system', text: `Falha ao testar voz (${(e as Error).message}).` });
+                  } finally {
+                    setTestingVoice(false);
                   }
-                } catch (e) {
-                  say({ role: 'system', text: `Falha ao testar voz (${(e as Error).message}).` });
-                } finally {
-                  setTestingVoice(false);
-                }
-              }}
-            >
-              {testingVoice ? 'Testando…' : 'Testar voz'}
-            </button>
+                }}
+              >
+                {testingVoice ? 'Testando…' : 'Testar voz'}
+              </button>
+
+              <button
+                type="button"
+                className="jv-reset jv-go"
+                onClick={() => {
+                  const next = !showVoiceStore;
+                  setShowVoiceStore(next);
+                  if (next) void loadVoiceCatalog({ refresh: false });
+                }}
+              >
+                {showVoiceStore ? 'Fechar lista de vozes' : 'Buscar mais vozes'}
+              </button>
+            </div>
+
+            {showVoiceStore && (
+              <div className="jv-vstore">
+                <div className="jv-vstore-bar">
+                  <select
+                    value={catalogLang}
+                    onChange={(e) => {
+                      const nextLang = e.target.value;
+                      setCatalogLang(nextLang);
+                      void loadVoiceCatalog({ lang: nextLang, q: catalogQuery });
+                    }}
+                  >
+                    <option value="pt_BR">Português (Brasil)</option>
+                    <option value="pt">Português (todos)</option>
+                    <option value="en">Inglês</option>
+                    <option value="all">Todas as línguas</option>
+                  </select>
+                  <button
+                    type="button"
+                    className="jv-reset"
+                    disabled={catalogLoading}
+                    onClick={() => void loadVoiceCatalog({ refresh: true, lang: catalogLang, q: catalogQuery })}
+                  >
+                    {catalogLoading ? 'Buscando…' : 'Atualizar'}
+                  </button>
+                </div>
+
+                <input
+                  type="search"
+                  placeholder="Filtrar por nome (ex.: faber, cadu, jeff, alan)..."
+                  value={catalogQuery}
+                  onChange={(e) => {
+                    const nextQ = e.target.value;
+                    setCatalogQuery(nextQ);
+                    void loadVoiceCatalog({ lang: catalogLang, q: nextQ });
+                  }}
+                />
+
+                {voiceStoreMsg && <p className="jv-hint">{voiceStoreMsg}</p>}
+                {catalogOnline === false && !voiceStoreMsg && (
+                  <p className="jv-hint">Modo offline: exibindo apenas a lista recomendada integrada.</p>
+                )}
+
+                <ul className="jv-vstore-list">
+                  {catalogLoading && catalogVoices.length === 0 && (
+                    <li className="jv-hint">Consultando catálogo de vozes…</li>
+                  )}
+                  {!catalogLoading && catalogVoices.length === 0 && (
+                    <li className="jv-hint">Nenhuma voz encontrada para esse filtro.</li>
+                  )}
+                  {catalogVoices.map((v) => {
+                    const isBusy = installingVoiceId === v.id;
+                    const isActive = settings.voice === `piper:${v.id}`;
+                    return (
+                      <li key={v.id} className={isActive ? 'on' : ''}>
+                        <div className="jv-vstore-meta">
+                          <b>{v.name}</b>
+                          <small>
+                            {v.lang_label} · {v.quality} · ~{v.size_mb} MB
+                            {v.installed ? ' · Instalada' : ''}
+                          </small>
+                        </div>
+                        <div className="jv-vstore-btns">
+                          {v.installed ? (
+                            <>
+                              <button
+                                type="button"
+                                className={`jv-reset${isActive ? ' jv-go' : ''}`}
+                                onClick={() => update({ voice: `piper:${v.id}` })}
+                              >
+                                {isActive ? 'Em uso' : 'Usar'}
+                              </button>
+                              <button
+                                type="button"
+                                className="jv-reset jv-vstore-del"
+                                title="Remover voz"
+                                aria-label={`Remover ${v.name}`}
+                                onClick={() => void deleteCatalogVoice(v.id)}
+                              >
+                                ×
+                              </button>
+                            </>
+                          ) : (
+                            <button
+                              type="button"
+                              className="jv-reset jv-go"
+                              disabled={Boolean(installingVoiceId)}
+                              onClick={() => void installCatalogVoice(v.id)}
+                            >
+                              {isBusy ? 'Baixando…' : 'Baixar'}
+                            </button>
+                          )}
+                        </div>
+                      </li>
+                    );
+                  })}
+                </ul>
+              </div>
+            )}
 
             <label>
               Velocidade da fala <output>{settings.rate.toFixed(2)}×</output>
@@ -2540,6 +2809,20 @@ const CSS = `
 .jv-swatches button.on{border-color:#fff}
 .jv-reset{height:44px;border:1px solid var(--line);border-radius:10px;background:transparent;color:var(--muted);cursor:pointer}
 .jv-reset:hover{color:var(--text);border-color:var(--acc)}
+.jv-vstore-actions{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.jv-vstore-warn{display:flex;flex-direction:column;gap:8px;padding:10px 12px;border:1px solid color-mix(in srgb,#f59e0b 55%,transparent);border-radius:10px;background:color-mix(in srgb,#f59e0b 10%,transparent);color:var(--text);font-size:13px;line-height:1.4}
+.jv-vstore{display:flex;flex-direction:column;gap:8px;padding:10px;border:1px solid var(--line);border-radius:10px;background:rgba(0,0,0,.22)}
+.jv-vstore-bar{display:grid;grid-template-columns:1fr auto;gap:8px}
+.jv-vstore-bar .jv-reset{padding:0 12px;height:40px}
+.jv-vstore-list{list-style:none;margin:0;padding:0;max-height:240px;overflow-y:auto;display:flex;flex-direction:column;gap:6px}
+.jv-vstore-list li{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:8px 10px;border:1px solid var(--line);border-radius:8px}
+.jv-vstore-list li.on{border-color:var(--acc)}
+.jv-vstore-meta{display:flex;flex-direction:column;min-width:0;gap:2px}
+.jv-vstore-meta b{color:var(--text);font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.jv-vstore-meta small{color:var(--muted);font-size:11px}
+.jv-vstore-btns{display:flex;gap:6px;flex-shrink:0}
+.jv-vstore-btns .jv-reset{height:34px;padding:0 12px;font-size:12px}
+.jv-vstore-del{padding:0 10px!important;font-size:16px!important}
 .jv-tour-scrim{justify-content:center;align-items:center;z-index:20;background:rgba(0,0,0,.6)}
 .jv-tour{width:min(560px,calc(100% - 32px));max-height:calc(100% - 48px);overflow-y:auto;gap:12px;padding:24px 28px;font-size:15px;line-height:1.55;color:var(--text)}
 .jv-tour h2{margin:0;font:600 15px/1.2 "Cascadia Mono",Consolas,monospace;letter-spacing:.25em;text-transform:uppercase;color:var(--acc)}

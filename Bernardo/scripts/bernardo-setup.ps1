@@ -382,7 +382,7 @@ try {
   if ($Launch) {
     try {
       $curHealth = Invoke-RestMethod -Uri 'http://127.0.0.1:8000/health' -TimeoutSec 1
-      if ($curHealth.service -eq 'bernardo' -and [int]($curHealth.api_version) -ge 6) {
+      if ($curHealth.service -eq 'bernardo' -and [int]($curHealth.api_version) -ge 7) {
         $reuseCurrent = $true
       } elseif ($curHealth.service -eq 'bernardo') {
         Say 'Encerrando instancia antiga do Bernardo para aplicar atualizacoes...' 'Yellow'
@@ -446,17 +446,39 @@ try {
       Say "Nao foi possivel baixar a voz pt-BR agora ($($_.Exception.Message)). Usando voz local do Windows com efeito metalico." 'Yellow'
     }
   }
-  $piperStamp = Join-Path $Root 'logs\piper-tts.stamp'
-  if (-not (Test-Path $piperStamp) -and -not $reuseCurrent) {
+  # Motor Piper portatil (piper.exe): evita erro de piper-phonemize no Python 3.12 Windows.
+  $piperBinDir = Join-Path $voicesDir 'piper'
+  $piperExe = Join-Path $piperBinDir 'piper.exe'
+  $piperNestedExe = Join-Path $piperBinDir 'piper\piper.exe'
+  if ((-not (Test-Path $piperExe)) -and (-not (Test-Path $piperNestedExe))) {
+    $piperZip = Join-Path $env:TEMP 'piper-windows-amd64.zip'
     try {
-      Say 'Verificando pacote de voz offline (piper-tts)...'
-      $chk = Start-Process -FilePath $venvPython -ArgumentList @('-c',(Format-ProcArg 'import piper')) -WorkingDirectory $Root -Wait -PassThru -WindowStyle Hidden
-      if ($chk.ExitCode -ne 0) {
-        Start-LoggedProcess $uv.Source @('pip','install','--python',$venvPython,'--upgrade-strategy','only-if-needed','piper-tts') $Root (Join-Path $Root 'logs\piper.log') (Join-Path $Root 'logs\piper-error.log') 'Piper'
+      Say 'Baixando motor de voz offline Piper (Windows portatil, ~20 MB, so na primeira vez)...'
+      $piperUrl = 'https://github.com/rhasspy/piper/releases/download/2023.11.14-2/piper_windows_amd64.zip'
+      try {
+        Download-File $piperUrl $piperZip (Join-Path $Root 'logs\piper-bin') 'Piper-Bin' 240
+      } catch {
+        $latestPiper = Invoke-RestMethod -Uri 'https://api.github.com/repos/rhasspy/piper/releases/latest' -Headers @{ 'User-Agent' = 'Bernardo-Setup' } -TimeoutSec 20
+        $asset = $latestPiper.assets | Where-Object { $_.name -eq 'piper_windows_amd64.zip' } | Select-Object -First 1
+        if (-not $asset -or -not $asset.browser_download_url) { throw }
+        Download-File $asset.browser_download_url $piperZip (Join-Path $Root 'logs\piper-bin') 'Piper-Bin' 240
       }
-      Set-Content -Path $piperStamp -Value 'ok'
+      New-Item -ItemType Directory -Force -Path $piperBinDir | Out-Null
+      Expand-Archive -Path $piperZip -DestinationPath $piperBinDir -Force
+      Remove-Item $piperZip -Force -ErrorAction SilentlyContinue
+      $foundPiper = Get-ChildItem $piperBinDir -Recurse -Filter 'piper.exe' | Select-Object -First 1
+      if ($foundPiper -and $foundPiper.DirectoryName -ne $piperBinDir) {
+        Get-ChildItem $foundPiper.DirectoryName -Force | Move-Item -Destination $piperBinDir -Force
+        Remove-Item $foundPiper.DirectoryName -Recurse -Force -ErrorAction SilentlyContinue
+      }
+      if (Test-Path $piperExe) {
+        Say 'Motor Piper portatil instalado em voices\piper\.' 'Green'
+      } else {
+        throw 'piper.exe nao encontrado apos extracao.'
+      }
     } catch {
-      Say "Nao foi possivel instalar piper-tts agora ($($_.Exception.Message)). Usando voz local do Windows." 'Yellow'
+      Remove-Item $piperZip -Force -ErrorAction SilentlyContinue
+      Say "Aviso: nao foi possivel baixar o motor Piper agora ($($_.Exception.Message)). Voce pode instalar direto pelo app em Modo Voz > Configuracoes." 'Yellow'
     }
   }
 

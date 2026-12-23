@@ -26,7 +26,7 @@ _MODELS_DIR = _ROOT / "models"
 _ALLOWED_HOSTS = {"127.0.0.1", "localhost", "::1"}
 _START_TS = time.time()
 
-_API_VERSION = 6
+_API_VERSION = 7
 _LOOK = "orb"
 _VISION_ON = False
 _VISION_AT = 0.0
@@ -305,12 +305,75 @@ class SpeechSynthesizeRequest(BaseModel):
     effect: str | None = None
 
 
+class VoiceInstallRequest(BaseModel):
+    voice_id: str
+
+
 @app.get("/v1/ultron/voices")
 def ultron_voices_list() -> dict[str, Any]:
+    voices = local_voice.list_available_voices()
+    eng = local_voice.piper_engine_status()
+    pt_br_installed = any(
+        v.get("backend") == "piper" and "pt" in (v.get("lang") or "").lower()
+        for v in voices
+    )
     return {
-        "voices": local_voice.list_available_voices(),
+        "voices": voices,
         "effects": local_voice.VOICE_EFFECTS,
+        "piper_ready": bool(eng["ready"]),
+        "piper_backend": eng["backend"],
+        "pt_br_installed": pt_br_installed,
     }
+
+
+@app.get("/v1/ultron/voices/catalog")
+async def ultron_voices_catalog(
+    request: Request,
+    refresh: bool = False,
+    lang: str = "pt_BR",
+    q: str = "",
+) -> dict[str, Any]:
+    _check_localhost(request)
+    return await asyncio.to_thread(
+        local_voice.fetch_voice_catalog,
+        refresh=refresh,
+        lang=lang,
+        q=q,
+    )
+
+
+@app.post("/v1/ultron/voices/install-engine")
+async def ultron_voices_install_engine(request: Request) -> dict[str, Any]:
+    _check_localhost(request)
+    try:
+        return await asyncio.to_thread(local_voice.install_piper_engine)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
+@app.post("/v1/ultron/voices/install")
+async def ultron_voices_install(
+    request: Request,
+    body: VoiceInstallRequest,
+) -> dict[str, Any]:
+    _check_localhost(request)
+    try:
+        return await asyncio.to_thread(local_voice.install_voice_from_catalog, body.voice_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
+@app.delete("/v1/ultron/voices/{voice_id}")
+def ultron_voices_delete(request: Request, voice_id: str) -> dict[str, Any]:
+    _check_localhost(request)
+    try:
+        return local_voice.delete_installed_voice(voice_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @app.post("/v1/speech/synthesize")
