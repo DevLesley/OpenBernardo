@@ -81,7 +81,7 @@ const DEFAULTS: Settings = {
   browserVoice: '',
   kokoroVoice: 'bm_george',
   rate: 1.05,
-  model: 'ultron-free',
+  model: 'qwen3.5:2b',
   replyStyle: 'short',
   callMe: '',
   creator: '',
@@ -132,6 +132,8 @@ function loadSettings(): Settings {
     // Uma vez: voz do Bernardo em português e reconhecimento local.
     if (saved.voz !== 2) Object.assign(saved, { voz: 2, engine: 'ultron', ears: 'whisper', browserVoice: '' });
     if (saved.voz3 !== 1) Object.assign(saved, { voz3: 1, pauseMs: 900, sensitivity: 4 });
+    // Uma vez: prioriza o modelo local em models/ para funcionar 100% offline.
+    if (saved.offline !== 1) Object.assign(saved, { offline: 1, model: LOCAL_MODEL });
     return { ...DEFAULTS, ...saved };
   } catch {
     return DEFAULTS;
@@ -869,7 +871,7 @@ export function UltronPage() {
             ? synthesizeSpeech(clean, { voiceId: s.kokoroVoice, speed: s.rate, signal: abort.signal }).catch(() => null)
             : engine === 'ultron'
               ? ultronSpeech(clean, abort.signal).catch((e) => {
-                if (!abort.signal.aborted) say({ role: 'system', text: `Voz online falhou (${(e as Error).message}); usando a voz do Windows.` });
+                if (!abort.signal.aborted) say({ role: 'system', text: `Voz do servidor falhou (${(e as Error).message}); usando a voz do navegador.` });
                 return null;
               })
               : null;
@@ -927,7 +929,7 @@ export function UltronPage() {
       // The brain adds live data, Gmail, PC control, memory and reminders,
       // streamed so speech starts on the first sentence. If it fails before
       // answering, we fall back to plain streaming chat below.
-      if (s.model !== LOCAL_MODEL && isSynced()) {
+      if (isSynced()) {
         try {
           const r = await fetch(hub() + '/v1/ultron/reply/stream', {
             method: 'POST',
@@ -937,6 +939,7 @@ export function UltronPage() {
               conversation_id: 'voice',
               messages,
               events: true,
+              model: s.model,
               image: (visionRef.current && visionFrame.grab()) || undefined,
             }),
             signal: abort.signal,
@@ -1610,7 +1613,7 @@ export function UltronPage() {
           )}
           <dl>
             <dt>Modelo</dt>
-            <dd title={stats?.model}>{stats?.model ? stats.model.split('/').pop() : settings.model === 'ultron-free' ? 'Nuvem · fallback auto' : 'Somente local'}</dd>
+            <dd title={stats?.model}>{stats?.model ? stats.model.split('/').pop() : settings.model === 'ultron-free' ? 'Nuvem · fallback local' : 'Local / Offline'}</dd>
             {stats?.gpu && <><dt>Vídeo</dt><dd>{stats.gpu.name}</dd></>}
             <dt>Velocidade</dt>
             <dd>{!stats ? 'conectando…' : stats.reply_ms ? `${(stats.reply_ms / 1000).toFixed(1)} s até a 1ª palavra` : 'sem resposta ainda'}</dd>
@@ -1875,8 +1878,8 @@ export function UltronPage() {
             <label>
               Cérebro
               <select value={settings.model} onChange={(e) => update({ model: e.target.value as Settings['model'] })}>
-                <option value="ultron-free">Nuvem primeiro (rápido, grátis, fallback automático)</option>
-                <option value="qwen3.5:2b">Somente local (privado, mais lento)</option>
+                <option value="qwen3.5:2b">Local / Offline (modelo em models/)</option>
+                <option value="ultron-free">Nuvem primeiro (requer internet, fallback local)</option>
               </select>
             </label>
 

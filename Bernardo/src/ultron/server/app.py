@@ -11,13 +11,13 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from ultron.server import pc_control, ultron_brain
+from ultron.server import local_voice, pc_control, ultron_brain
 
 _ROOT = Path(__file__).resolve().parents[3]
 _STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -263,31 +263,135 @@ def memory_stats() -> dict[str, Any]:
 
 @app.get("/v1/speech/health")
 def speech_health() -> dict[str, Any]:
-    return {"available": False, "reason": "Use o microfone do navegador ou instale faster-whisper."}
+    return local_voice.stt_health()
 
 
 @app.get("/v1/speech/tts/health")
 def tts_health() -> dict[str, Any]:
-    return {"available": False, "reason": "Use a voz do navegador."}
+    return local_voice.tts_health()
+
+
+class SpeechSynthesizeRequest(BaseModel):
+    text: str
+    voice_id: str | None = None
+    speed: float = 1.05
+
+
+@app.post("/v1/speech/synthesize")
+def speech_synthesize(request: Request, body: SpeechSynthesizeRequest) -> Response:
+    _check_localhost(request)
+    try:
+        audio_bytes, media_type = local_voice.synthesize(
+            body.text,
+            ultron_fx=False,
+            voice_id=body.voice_id,
+            speed=body.speed,
+        )
+        return Response(content=audio_bytes, media_type=media_type)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
+@app.post("/v1/ultron/speak")
+def ultron_speak(request: Request, body: SpeechSynthesizeRequest) -> Response:
+    _check_localhost(request)
+    try:
+        audio_bytes, media_type = local_voice.synthesize(
+            body.text,
+            ultron_fx=True,
+            voice_id=body.voice_id,
+            speed=body.speed,
+        )
+        return Response(content=audio_bytes, media_type=media_type)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
+@app.post("/v1/speech/transcribe")
+async def speech_transcribe(request: Request, file: UploadFile = File(...)) -> dict[str, Any]:
+    _check_localhost(request)
+    audio_bytes = await file.read()
+    if not audio_bytes:
+        raise HTTPException(status_code=400, detail="Áudio vazio.")
+    try:
+        return local_voice.transcribe(audio_bytes, filename=file.filename or "recording.webm", language="pt")
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
 
 
 # ---------------------------------------------------------------------------
-# Chat proxy (OpenAI-compatible)
+# Chat proxy (OpenAI-compatible, supports SSE streaming for local GGUF)
 # ---------------------------------------------------------------------------
 
 
 @app.post("/v1/chat/completions")
-async def chat_completions(request: Request) -> JSONResponse:
+async def chat_completions(request: Request) -> Response:
     _check_localhost(request)
     body = await request.json()
     messages = body.get("messages") or []
     model = body.get("model") or "qwen3.5:2b"
-    text, _ = ultron_brain.reply("chat", messages, model=model)
+    temperature = float(body.get("temperature", 0.4))
+    max_tokens = int(body.get("max_tokens", 512))
+    stream = bool(body.get("stream", False))
+    created = int(time.time())
+    cmpl_id = f"chatcmpl-{int(time.time() * 1000)}"
+
+    if stream:
+        def _sse_gen():
+            for delta in ultron_brain.reply_stream(
+                "chat",
+                messages,
+                events=False,
+                model=model,
+                temperature=temperature,
+                max_tokens=max_tokens,
+            ):
+                chunk = {
+                    "id": cmpl_id,
+                    "object": "chat.completion.chunk",
+                    "created": created,
+                    "model": model,
+                    "choices": [
+                        {
+                            "index": 0,
+                            "delta": {"content": delta},
+                            "finish_reason": None,
+                        }
+                    ],
+                }
+                yield f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n"
+            done_chunk = {
+                "id": cmpl_id,
+                "object": "chat.completion.chunk",
+                "created": created,
+                "model": model,
+                "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+            }
+            yield f"data: {json.dumps(done_chunk, ensure_ascii=False)}\n\n"
+            yield "data: [DONE]\n\n"
+
+        return StreamingResponse(
+            _sse_gen(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+
+    text, _ = ultron_brain.reply(
+        "chat",
+        messages,
+        model=model,
+        temperature=temperature,
+        max_tokens=max_tokens,
+    )
     return JSONResponse(
         {
-            "id": f"chatcmpl-{int(time.time() * 1000)}",
+            "id": cmpl_id,
             "object": "chat.completion",
-            "created": int(time.time()),
+            "created": created,
             "model": model,
             "choices": [
                 {
@@ -383,11 +487,29 @@ def ultron_voice_check() -> dict[str, Any]:
     return {"owner": True, "score": None}
 
 
+class LoadModelRequest(BaseModel):
+    model: str = ""
+
+
+@app.post("/v1/ultron/models/load")
+def ultron_load_model(request: Request, body: LoadModelRequest) -> dict[str, Any]:
+    _check_localhost(request)
+    target = ultron_brain.resolve_gguf_path(body.model or None)
+    if target is None:
+        raise HTTPException(status_code=404, detail="Modelo .gguf não encontrado na pasta models/.")
+    ok, msg = ultron_brain.start_llama_server(target, force_restart=True)
+    if not ok:
+        raise HTTPException(status_code=500, detail=msg)
+    return {"ok": True, "model": target.stem, "message": msg}
+
+
 class ReplyStreamRequest(BaseModel):
     conversation_id: str = "voice"
     messages: list[dict[str, Any]] = Field(default_factory=list)
     events: bool = False
     model: str = "qwen3.5:2b"
+    temperature: float = 0.4
+    max_tokens: int = 512
 
 
 @app.post("/v1/ultron/reply/stream")
@@ -399,6 +521,8 @@ def ultron_reply_stream(request: Request, body: ReplyStreamRequest) -> Streaming
             body.messages,
             events=body.events,
             model=body.model,
+            temperature=body.temperature,
+            max_tokens=body.max_tokens,
         ),
         media_type="text/plain; charset=utf-8",
     )

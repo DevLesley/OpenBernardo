@@ -315,9 +315,13 @@ try {
   # Modelos de voz (Whisper) baixados aqui, para o servidor nao travar ao abrir.
   $voiceStamp=Join-Path $Root 'logs\whisper-base.stamp'
   if(-not (Test-Path $voiceStamp)){
-    Say 'Baixando o reconhecimento de voz em portugues (cerca de 220 MB, so na primeira vez)...'
-    Start-LoggedProcess $venvPython @('-c',"`"from faster_whisper import download_model as d; d('tiny'); d('base')`"") $Root (Join-Path $Root 'logs\voz.log') (Join-Path $Root 'logs\voz-error.log') 'Voz'
-    Set-Content -Path $voiceStamp -Value 'ok'
+    try {
+      Say 'Baixando o reconhecimento de voz em portugues (cerca de 220 MB, so na primeira vez)...'
+      Start-LoggedProcess $venvPython @('-c',"`"from faster_whisper import download_model as d; d('tiny'); d('base')`"") $Root (Join-Path $Root 'logs\voz.log') (Join-Path $Root 'logs\voz-error.log') 'Voz'
+      Set-Content -Path $voiceStamp -Value 'ok'
+    } catch {
+      Say 'Sem internet para baixar o Whisper agora; continuando em modo offline.' 'Yellow'
+    }
   }
 
   if(-not (Get-ChildItem (Join-Path $Root 'models') -Filter '*.gguf' -Recurse -ErrorAction SilentlyContinue)){

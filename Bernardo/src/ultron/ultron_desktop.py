@@ -3,11 +3,9 @@
 from __future__ import annotations
 
 import argparse
-import atexit
 import logging
 import os
 import platform
-import socket
 import subprocess
 import sys
 import threading
@@ -52,8 +50,7 @@ def _redirect_stdio_if_missing(log_path: Path) -> None:
             sys.stderr = stream
 
 
-def _setup_logging(log_dir: Path) -> Path:
-    log_path = log_dir / "desktop.log"
+def _setup_logging(log_path: Path) -> None:
     _redirect_stdio_if_missing(log_path)
     handlers: list[logging.Handler] = [
         logging.FileHandler(log_path, encoding="utf-8"),
@@ -66,15 +63,6 @@ def _setup_logging(log_dir: Path) -> Path:
         handlers=handlers,
         force=True,
     )
-    return log_path
-
-
-def _port_open(host: str, port: int) -> bool:
-    try:
-        with socket.create_connection((host, port), timeout=0.5):
-            return True
-    except OSError:
-        return False
 
 
 def _health_ok(url: str, timeout: float = 0.75) -> bool:
@@ -95,50 +83,52 @@ def _find_first_gguf() -> Path | None:
     return None
 
 
-def _start_llama_server(log_dir: Path) -> tuple[subprocess.Popen[bytes] | None, object | None]:
-    if _port_open(_SERVER_HOST, _LLAMA_PORT):
-        logging.info("llama-server já está ativo na porta %d.", _LLAMA_PORT)
-        return None, None
-    exe_name = "llama-server.exe" if _IS_WINDOWS else "llama-server"
-    llama_exe = _ROOT / "llama" / exe_name
-    model = _find_first_gguf()
-    if not llama_exe.is_file():
-        logging.info("llama-server não encontrado em %s (continuando sem motor local).", llama_exe)
-        return None, None
-    if model is None:
-        logging.info("Nenhum modelo .gguf em models/ (continuando sem motor local).")
-        return None, None
+def _monitor_llama(proc: subprocess.Popen[bytes], log_path: Path) -> None:
+    time.sleep(1.5)
+    code = proc.poll()
+    if code is not None:
+        logging.warning(
+            "llama-server encerrou logo ao iniciar (codigo %s). Verifique %s",
+            code,
+            log_path,
+        )
+        return
+    url = f"http://{_SERVER_HOST}:{_LLAMA_PORT}/health"
+    for _ in range(120):
+        if proc.poll() is not None:
+            logging.warning("llama-server parou durante o carregamento (codigo %s).", proc.returncode)
+            return
+        try:
+            with urllib.request.urlopen(url, timeout=0.75) as resp:
+                if resp.status == 200:
+                    logging.info("llama-server pronto na porta %d.", _LLAMA_PORT)
+                    return
+        except (urllib.error.URLError, OSError):
+            pass
+        time.sleep(0.5)
 
-    log_file = open(log_dir / "llama-server.log", "ab")
-    cmd = [
-        str(llama_exe),
-        "-m",
-        str(model),
-        "--host",
-        _SERVER_HOST,
-        "--port",
-        str(_LLAMA_PORT),
-        "-c",
-        "4096",
-    ]
-    kwargs: dict = {
-        "cwd": str(llama_exe.parent),
-        "stdout": log_file,
-        "stderr": subprocess.STDOUT,
-        "stdin": subprocess.DEVNULL,
-        "shell": False,
-    }
-    if _IS_WINDOWS:
-        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
 
-    logging.info("Iniciando llama-server com %s na porta %d...", model.name, _LLAMA_PORT)
+def _start_llama_server(log_dir: Path) -> None:
     try:
-        proc = subprocess.Popen(cmd, **kwargs)
-        return proc, log_file
-    except OSError:
+        from ultron.server import ultron_brain
+
+        model = _find_first_gguf()
+        ok, msg = ultron_brain.start_llama_server(
+            model, log_dir=log_dir, port=_LLAMA_PORT
+        )
+        if ok:
+            logging.info("%s", msg)
+            proc = ultron_brain.get_managed_llama_proc()
+            if proc is not None:
+                threading.Thread(
+                    target=_monitor_llama,
+                    args=(proc, log_dir / "llama-server.log"),
+                    daemon=True,
+                ).start()
+        else:
+            logging.info("%s (continuando sem motor local).", msg)
+    except Exception:
         logging.exception("Falha ao iniciar llama-server (continuando sem motor local).")
-        log_file.close()
-        return None, None
 
 
 def _wait_and_open(url: str) -> None:
@@ -165,7 +155,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     log_dir = _log_dir()
-    _setup_logging(log_dir)
+    _setup_logging(log_dir / "desktop.log")
     logging.info("Iniciando Bernardo desktop (root=%s, host=%s, port=%d)", _ROOT, args.host, args.port)
 
     os.environ.setdefault("LLAMA_SERVER_URL", f"http://{_SERVER_HOST}:{_LLAMA_PORT}")
@@ -173,7 +163,6 @@ def main(argv: list[str] | None = None) -> int:
 
     url = f"http://{args.host}:{args.port}"
 
-    # Se outra instância do Bernardo já estiver rodando e saudável, apenas abre a interface.
     if _health_ok(url, timeout=0.75):
         logging.info("Bernardo já está ativo em %s.", url)
         if args.open:
@@ -190,23 +179,7 @@ def main(argv: list[str] | None = None) -> int:
     if not static_index.is_file():
         logging.warning("Interface compilada ausente em %s", static_index)
 
-    llama_proc, llama_log = _start_llama_server(log_dir)
-
-    def _cleanup() -> None:
-        if llama_proc is not None and llama_proc.poll() is None:
-            logging.info("Encerrando llama-server...")
-            llama_proc.terminate()
-            try:
-                llama_proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                llama_proc.kill()
-        if llama_log is not None:
-            try:
-                llama_log.close()
-            except Exception:
-                pass
-
-    atexit.register(_cleanup)
+    _start_llama_server(log_dir)
 
     try:
         import uvicorn
@@ -216,7 +189,6 @@ def main(argv: list[str] | None = None) -> int:
         if args.open:
             threading.Thread(target=_wait_and_open, args=(url,), daemon=True).start()
 
-        # log_config=None evita que o uvicorn tente usar isatty() em stdout/stderr nulos (pythonw.exe).
         uvicorn.run(
             app,
             host=args.host,
